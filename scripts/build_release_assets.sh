@@ -25,6 +25,7 @@ mkdir -p "$RELEASES_DIR"
 rm -f "$ZIP_PATH" "$CHECKSUM_PATH" "$DMG_RELEASE_PATH" "$DMG_CHECKSUM_PATH"
 
 ditto -c -k --norsrc --noextattr --keepParent "$APP_DIR" "$ZIP_PATH"
+python3 scripts/verify_release_paths.py "$ZIP_PATH"
 shasum -a 256 "$ZIP_PATH" | awk '{print $1}' > "$CHECKSUM_PATH"
 cp "$DMG_PATH" "$DMG_RELEASE_PATH"
 shasum -a 256 "$DMG_RELEASE_PATH" | awk '{print $1}' > "$DMG_CHECKSUM_PATH"

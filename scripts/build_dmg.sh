@@ -134,6 +134,7 @@ if [[ "$(stat -f '%d' "$MOUNT_POINT")" != "$(stat -f '%r' "$DEVICE")" ]]; then
 fi
 xattr -cr "$MOUNT_POINT/$APP_NAME.app"
 codesign --verify --deep --strict "$MOUNT_POINT/$APP_NAME.app"
+python3 scripts/verify_release_paths.py "$MOUNT_POINT"
 
 sync
 hdiutil detach "$DEVICE" -quiet

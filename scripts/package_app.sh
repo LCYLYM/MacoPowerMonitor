@@ -5,7 +5,6 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="MacoPowerMonitor"
 PRODUCT_NAME="Maco Power Monitor"
 BUNDLE_ID="com.codex.maco-power-monitor"
-BUILD_DIR="$ROOT_DIR/.build"
 DIST_DIR="$ROOT_DIR/dist"
 APP_DIR="$DIST_DIR/$APP_NAME.app"
 CONTENTS_DIR="$APP_DIR/Contents"
@@ -24,10 +23,10 @@ fi
 
 swift scripts/generate_brand_assets.swift
 
-swift build -c release
+swift build -c release -debug-info-format none
 
-EXECUTABLE_PATH="$(find "$BUILD_DIR" -type f -path "*/release/$APP_NAME" | head -n 1)"
-if [[ -z "$EXECUTABLE_PATH" ]]; then
+EXECUTABLE_PATH="$(swift build -c release --show-bin-path)/$APP_NAME"
+if [[ ! -f "$EXECUTABLE_PATH" ]]; then
   echo "Could not find release executable for $APP_NAME" >&2
   exit 1
 fi
@@ -43,6 +42,8 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$EXECUTABLE_PATH" "$MACOS_DIR/$APP_NAME"
 cp "$ICON_PATH" "$RESOURCES_DIR/AppIcon.icns"
 chmod +x "$MACOS_DIR/$APP_NAME"
+# Strip the distribution copy before signing, leaving local build products intact.
+xcrun strip -S -x "$MACOS_DIR/$APP_NAME"
 
 cat > "$CONTENTS_DIR/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -90,6 +91,8 @@ if command -v codesign >/dev/null 2>&1; then
   codesign --force --deep --sign - "$APP_DIR"
   codesign --verify --deep --strict "$APP_DIR"
 fi
+
+python3 scripts/verify_release_paths.py "$APP_DIR"
 
 echo "Packaged app:"
 echo "$APP_DIR"
