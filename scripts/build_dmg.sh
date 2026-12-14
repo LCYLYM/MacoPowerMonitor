@@ -48,6 +48,10 @@ trap cleanup EXIT
 customize_finder_window() {
   osascript <<EOF &
 tell application "Finder"
+  repeat 20 times
+    if exists disk "$PRODUCT_NAME" then exit repeat
+    delay 0.25
+  end repeat
   tell disk "$PRODUCT_NAME"
     open
     set current view of container window to icon view
@@ -92,7 +96,7 @@ EOF
 }
 
 mkdir -p "$STAGING_DIR/.background"
-cp -R "$APP_DIR" "$STAGING_DIR/"
+ditto --norsrc --noextattr "$APP_DIR" "$STAGING_DIR/$APP_NAME.app"
 ln -s /Applications "$STAGING_DIR/Applications"
 cp "$BACKGROUND_PATH" "$STAGING_DIR/.background/background.png"
 cp "$VOLUME_ICON_PATH" "$STAGING_DIR/.VolumeIcon.icns"
@@ -105,6 +109,11 @@ hdiutil create \
   -format UDRW \
   "$RW_DMG_PATH"
 
+if [[ -e "$MOUNT_POINT" ]]; then
+  echo "Volume already mounted: $MOUNT_POINT" >&2
+  exit 1
+fi
+
 DEVICE="$(hdiutil attach -readwrite -noverify -noautoopen "$RW_DMG_PATH" | awk '/Apple_HFS/ {print $1; exit}')"
 if [[ -z "$DEVICE" ]]; then
   echo "Failed to mount temporary DMG" >&2
@@ -116,6 +125,15 @@ if [[ -f "$MOUNT_POINT/.VolumeIcon.icns" ]]; then
 fi
 SetFile -a C "$MOUNT_POINT"
 customize_finder_window
+
+# Synced build directories may add FinderInfo after signing. Clean only the
+# copy inside the newly mounted image, then verify before distributing it.
+if [[ "$(stat -f '%d' "$MOUNT_POINT")" != "$(stat -f '%r' "$DEVICE")" ]]; then
+  echo "Unexpected image mount point" >&2
+  exit 1
+fi
+xattr -cr "$MOUNT_POINT/$APP_NAME.app"
+codesign --verify --deep --strict "$MOUNT_POINT/$APP_NAME.app"
 
 sync
 hdiutil detach "$DEVICE" -quiet

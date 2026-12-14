@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import IOKit.ps
 import OSLog
 import SwiftUI
 
@@ -8,6 +9,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let store = PowerMonitorStore.shared
     private let runtimeSettings = AppRuntimeSettings.shared
     private let logger = Logger(subsystem: AppConstants.subsystem, category: "app")
+    private var powerNotification: CFRunLoopSource?
+    private let preferences = PanelPreferences()
     private var statusItem: NSStatusItem?
     private var panel: NSPanel?
     private var cancellables = Set<AnyCancellable>()
@@ -17,6 +20,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        // Also cover a SwiftPM launch while the installed menu bar app is running.
+        let current = NSRunningApplication.current
+        if NSWorkspace.shared.runningApplications.contains(where: {
+            $0.processIdentifier != current.processIdentifier && !$0.isTerminated &&
+            $0.executableURL?.lastPathComponent == "MacoPowerMonitor" &&
+            ($0.launchDate ?? .distantPast) <= (current.launchDate ?? .distantFuture)
+        }) {
+            NSApp.terminate(nil)
+            return
+        }
         runtimeSettings.configureOnLaunch()
 
         if let selfTest = ProcessInfo.processInfo.environment["MACO_POWER_MONITOR_SELF_TEST"] {
@@ -26,18 +39,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         configureObservers()
+        store.start()
         DispatchQueue.main.async { [weak self] in
             self?.configureStatusItemIfNeeded()
         }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        if let globalMonitor {
-            NSEvent.removeMonitor(globalMonitor)
-        }
-        if let localMonitor {
-            NSEvent.removeMonitor(localMonitor)
-        }
+        stopEventMonitors()
+        if let powerNotification { CFRunLoopSourceInvalidate(powerNotification) }
+        store.suspend()
     }
 
     private func configureStatusItemIfNeeded() {
@@ -93,6 +104,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func configureObservers() {
+        powerNotification = IOPSCreateLimitedPowerNotification({ _ in
+            Task { @MainActor in PowerMonitorStore.shared.refreshNow() }
+        }, nil)?.takeRetainedValue()
+        if let powerNotification {
+            CFRunLoopAddSource(CFRunLoopGetMain(), powerNotification, .commonModes)
+        }
+        let center = NSWorkspace.shared.notificationCenter
+        center.addObserver(self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
+        center.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
         store.$latestSnapshot
             .receive(on: RunLoop.main)
             .sink { [weak self] snapshot in
@@ -100,6 +120,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             .store(in: &cancellables)
     }
+
+    @objc private func willSleep() { store.suspend() }
+    @objc private func didWake() { store.start() }
 
     private func updateStatusItem(snapshot: PowerSnapshot?) {
         guard let button = statusItem?.button else { return }
@@ -148,6 +171,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func showPanel() {
+        store.openPanel()
         let panel = ensurePanel()
         if let button = statusItem?.button {
             position(panel: panel, relativeTo: button)
@@ -162,18 +186,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func closePanel() {
         panel?.orderOut(nil)
+        panel?.contentViewController = nil
+        panel = nil
         stopEventMonitors()
     }
 
     private func ensurePanel() -> NSPanel {
-        if let panel {
-            if let hostingController = panel.contentViewController as? NSHostingController<ContentView> {
-                hostingController.rootView = ContentView(store: store)
-            }
-            return panel
-        }
-
-        let contentView = ContentView(store: store)
+        if let panel { return panel }
+        let contentView = ContentView(store: store, preferences: preferences)
         let hostingController = NSHostingController(rootView: contentView)
         let panel = FloatingPanel(contentViewController: hostingController)
         panel.setContentSize(NSSize(width: AppConstants.panelWidth, height: AppConstants.panelHeight))
@@ -193,7 +213,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let visibleFrame = buttonWindow.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? .zero
 
         let x = min(max(buttonFrame.maxX - AppConstants.panelWidth, visibleFrame.minX + 8), visibleFrame.maxX - AppConstants.panelWidth - 8)
-        let y = buttonFrame.minY - AppConstants.panelHeight - 8
+        let y = max(visibleFrame.minY + 6, buttonFrame.minY - AppConstants.panelHeight - 8)
         panel.setFrame(NSRect(x: x, y: y, width: AppConstants.panelWidth, height: AppConstants.panelHeight), display: true)
     }
 
@@ -209,18 +229,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             Task { @MainActor in
-                self?.closePanel()
+                if NSApp.modalWindow == nil { self?.closePanel() }
             }
         }
 
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
-            guard let self else { return event }
+            guard let self, NSApp.modalWindow == nil else { return event }
             if event.type == .keyDown, event.keyCode == 53 {
                 self.closePanel()
                 return nil
             }
 
-            if let panel = self.panel, panel.isVisible, !self.belongsToPanelHierarchy(event.window) {
+            if event.type != .keyDown, event.window != self.statusItem?.button?.window,
+               let panel = self.panel, panel.isVisible, !self.belongsToPanelHierarchy(event.window) {
                 self.closePanel()
             }
             return event
@@ -269,7 +290,7 @@ private final class FloatingPanel: NSPanel {
     convenience init(contentViewController: NSViewController) {
         self.init(
             contentRect: NSRect(x: 0, y: 0, width: AppConstants.panelWidth, height: AppConstants.panelHeight),
-            styleMask: [.nonactivatingPanel, .titled, .fullSizeContentView],
+            styleMask: [.nonactivatingPanel, .borderless],
             backing: .buffered,
             defer: false
         )

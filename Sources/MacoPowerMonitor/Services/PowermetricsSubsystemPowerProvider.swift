@@ -1,58 +1,14 @@
 import Foundation
-import OSLog
 
 struct SubsystemPowerMetrics: Sendable {
     let cpuWatts: Double?
     let gpuWatts: Double?
     let aneWatts: Double?
-    let unavailableReason: String?
 }
 
-final class PowermetricsSubsystemPowerProvider: @unchecked Sendable {
+struct PowermetricsSubsystemPowerProvider: Sendable {
     static let shared = PowermetricsSubsystemPowerProvider()
     static let autoAttemptDefaultsKey = "powermetrics.autoAttempt"
-
-    private let logger = Logger(subsystem: AppConstants.subsystem, category: "powermetrics")
-    private let queue = DispatchQueue(label: "com.codex.MacoPowerMonitor.powermetrics")
-    private var cachedMetrics = SubsystemPowerMetrics(cpuWatts: nil, gpuWatts: nil, aneWatts: nil, unavailableReason: nil)
-    private var lastRefreshDate: Date?
-    private let refreshInterval: TimeInterval = 120
-
-    func currentMetrics() -> SubsystemPowerMetrics {
-        queue.sync {
-            let now = Date()
-            if let lastRefreshDate,
-               now.timeIntervalSince(lastRefreshDate) < refreshInterval {
-                return cachedMetrics
-            }
-
-            guard UserDefaults.standard.bool(forKey: Self.autoAttemptDefaultsKey) else {
-                cachedMetrics = SubsystemPowerMetrics(
-                    cpuWatts: nil,
-                    gpuWatts: nil,
-                    aneWatts: nil,
-                    unavailableReason: "在设置中启用自动尝试或手动进行管理员采样"
-                )
-                lastRefreshDate = now
-                return cachedMetrics
-            }
-
-            do {
-                cachedMetrics = try fetchMetrics()
-            } catch {
-                logger.error("powermetrics probe failed: \(error.localizedDescription, privacy: .public)")
-                cachedMetrics = SubsystemPowerMetrics(
-                    cpuWatts: nil,
-                    gpuWatts: nil,
-                    aneWatts: nil,
-                    unavailableReason: "分项功耗需要管理员权限（powermetrics）"
-                )
-            }
-
-            lastRefreshDate = now
-            return cachedMetrics
-        }
-    }
 
     func refreshInteractively() throws -> SubsystemPowerMetrics {
         let appleScript = """
@@ -64,15 +20,10 @@ final class PowermetricsSubsystemPowerProvider: @unchecked Sendable {
             throw CocoaError(.fileReadCorruptFile)
         }
 
-        let metrics = try parseMetrics(from: decoded)
-        queue.sync {
-            cachedMetrics = metrics
-            lastRefreshDate = Date()
-        }
-        return metrics
+        return try parseMetrics(from: decoded)
     }
 
-    private func fetchMetrics() throws -> SubsystemPowerMetrics {
+    func fetchMetrics() throws -> SubsystemPowerMetrics {
         let data = try CommandRunner.run(
             executable: "/usr/bin/sudo",
             arguments: ["-n", "/usr/bin/powermetrics", "--samplers", "cpu_power,gpu_power,ane_power", "-n", "1", "-f", "plist"]
@@ -92,7 +43,8 @@ final class PowermetricsSubsystemPowerProvider: @unchecked Sendable {
         let gpuWatts = extractWatts(from: plist, matching: ["gpu"])
         let aneWatts = extractWatts(from: plist, matching: ["ane"])
 
-        return SubsystemPowerMetrics(cpuWatts: cpuWatts, gpuWatts: gpuWatts, aneWatts: aneWatts, unavailableReason: nil)
+        guard cpuWatts != nil || gpuWatts != nil || aneWatts != nil else { throw CocoaError(.fileReadCorruptFile) }
+        return SubsystemPowerMetrics(cpuWatts: cpuWatts, gpuWatts: gpuWatts, aneWatts: aneWatts)
     }
 
     private func extractWatts(from object: Any, matching keywords: [String]) -> Double? {

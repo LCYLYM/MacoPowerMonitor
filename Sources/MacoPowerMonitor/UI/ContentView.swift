@@ -1,638 +1,433 @@
 import SwiftUI
 
+@MainActor
+final class PanelPreferences: ObservableObject {
+    @Published var metrics: Set<ChartMetric> = Set(ChartMetric.allCases)
+    @Published var range: ChartTimeRange = .twentyFourHours
+}
+
+private typealias Theme = PowerMonitorTheme
+
 struct ContentView: View {
     @ObservedObject var store: PowerMonitorStore
-    @State private var selectedChartMetrics: Set<ChartMetric> = Set(ChartMetric.allCases)
-    @State private var selectedRange: ChartTimeRange = .twentyFourHours
-    @State private var showingSettings = false
+    @ObservedObject var preferences: PanelPreferences
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var settings = false
+    @State private var analysis = false
+    @Environment(\.accessibilityReduceTransparency) private var opaque
 
     var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 24)
-                .fill(Color.clear)
-                .background(
-                    VisualEffectGlassView(material: .hudWindow, blendingMode: .behindWindow)
-                        .clipShape(RoundedRectangle(cornerRadius: 24))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 24)
-                        .fill(PowerMonitorTheme.backgroundGradient.opacity(0.72))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 24)
-                        .strokeBorder(Color.white.opacity(0.12))
-                )
-
-            ScrollView(.vertical, showsIndicators: true) {
-                VStack(spacing: 8) {
-                    headerSection
-                    chartSection
-                    summaryGridSection
-                    processSection
-                    footerSection
+        ScrollViewReader { proxy in
+            if analysis {
+                EnergyReportView(store: store, presented: $analysis)
+            } else {
+                VStack(spacing: 0) {
+                    toolbar(proxy)
+                    Divider()
+                    if settings {
+                        ScrollView {
+                            VStack(spacing: 12) { SettingsView(store: store) }.padding(14)
+                        }
+                    } else {
+                        ScrollView {
+                            VStack(spacing: 12) {
+                                if let error = store.lastErrorMessage ?? store.writeWarning ?? store.historyWarning {
+                                    Label(error, systemImage: "exclamationmark.triangle")
+                                        .foregroundStyle(Theme.orange).font(.callout)
+                                }
+                                overview.id("overview")
+                                Trends(store: store, preferences: preferences, analysis: $analysis)
+                                PowerDetails(store: store)
+                            }
+                            .padding(14)
+                        }
+                        .coordinateSpace(name: "dashboard")
+                    }
                 }
-                .padding(10)
             }
         }
-        .frame(width: AppConstants.panelWidth)
-        .frame(height: AppConstants.panelHeight)
-        .clipped()
-        .sheet(isPresented: $showingSettings) {
-            SettingsView(store: store)
+        .frame(width: AppConstants.panelWidth, height: AppConstants.panelHeight)
+        .background {
+            if !opaque { VisualEffectGlassView(material: .hudWindow, blendingMode: .behindWindow) }
+            Theme.backgroundGradient.opacity(opaque ? 1 : 0.93)
         }
+        .clipShape(RoundedRectangle(cornerRadius: 20))
+        .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(Theme.cardBorder))
+        .environment(\.colorScheme, .dark)
+        .tint(Theme.accent)
     }
 
-    private var headerSection: some View {
-        VStack(spacing: 8) {
+    private func toolbar(_ proxy: ScrollViewProxy) -> some View {
+        HStack(spacing: 12) {
+            if settings {
+                Button { settings = false } label: { Label("返回", systemImage: "chevron.left") }
+                    .keyboardShortcut("[")
+                Spacer()
+                Text("设置").font(.headline)
+                Spacer()
+                Text("v\(AppConstants.appVersion)").foregroundStyle(Theme.tertiary)
+            } else {
+                jump("电源监控", "bolt.fill", "overview", proxy).font(.headline)
+                if let snapshot = store.latestSnapshot {
+                    Text(snapshot.timestamp.formatted(.dateTime.locale(Locale(identifier: "zh_CN")).hour(.twoDigits(amPM: .omitted)).minute().second()))
+                        .font(.caption.monospacedDigit()).foregroundStyle(Theme.tertiary)
+                        .help("最近一次采样时间")
+                }
+                Spacer()
+                jump("应用能耗", "square.grid.2x2", "apps", proxy).labelStyle(.iconOnly)
+                jump("电池健康", "heart", "health", proxy).labelStyle(.iconOnly)
+                Divider().frame(height: 15)
+                Button { store.refreshNow() } label: {
+                    Label("立即刷新", systemImage: "arrow.clockwise").frame(width: 24, height: 28)
+                }
+                .labelStyle(.iconOnly).keyboardShortcut("r").disabled(store.refreshing)
+                .help("刷新电源数据 (⌘R)")
+                Button { settings = true } label: {
+                    Label("设置", systemImage: "gearshape").frame(width: 24, height: 28)
+                }
+                .labelStyle(.iconOnly).keyboardShortcut(",").help("设置 (⌘,)")
+            }
+        }
+        .buttonStyle(.borderless)
+        .foregroundStyle(.white)
+        .padding(.horizontal, 18)
+        .frame(height: 44)
+    }
+
+    private func jump(_ title: String, _ icon: String, _ id: String, _ proxy: ScrollViewProxy) -> some View {
+        Button {
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                proxy.scrollTo(id, anchor: .top)
+            }
+        } label: {
+            Label(title, systemImage: icon).frame(minWidth: 24, minHeight: 28)
+        }
+        .help(id == "overview" ? "回到顶部" : title)
+    }
+
+    private var overview: some View {
+        let snapshot = store.latestSnapshot
+        let level = snapshot?.batteryLevel ?? 0
+        let chargeColor = level < 0.2 && snapshot?.source == .battery ? Theme.orange : Theme.green
+        return VStack(spacing: 10) {
+            HStack(spacing: 18) {
+                ZStack {
+                    Circle().stroke(Color.white.opacity(0.1), lineWidth: 7)
+                    Circle().trim(from: 0, to: level)
+                        .stroke(chargeColor, style: StrokeStyle(lineWidth: 7, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                    Text(snapshot.map { PowerFormatting.percent($0.batteryLevel) } ?? "—")
+                        .font(.system(size: 23, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                }
+                .frame(width: 72, height: 72).padding(4)
+                .accessibilityLabel("电池电量")
+                .accessibilityValue(snapshot.map { PowerFormatting.percent($0.batteryLevel) } ?? "未知")
+                VStack(alignment: .leading, spacing: 5) {
+                    Label(snapshot?.displayStatusText ?? "正在读取", systemImage: snapshot?.source == .acPower ? "powerplug.fill" : "battery.75percent")
+                        .font(.headline).foregroundStyle(chargeColor)
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        Text(headlinePower.map { String(format: "%.1f", $0) } ?? "—")
+                            .font(.system(size: 34, weight: .medium, design: .rounded))
+                        Text("W").font(.title3).foregroundStyle(Theme.tertiary)
+                        Text(snapshot?.source == .battery ? "电池输出" : "系统输入")
+                            .font(.callout).foregroundStyle(Theme.tertiary)
+                    }.monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
+                    Text(estimate).font(.callout).foregroundStyle(Theme.tertiary)
+                }
+                Spacer(minLength: 0)
+            }
+            Divider()
             HStack {
-                Image(systemName: "menubar.dock.rectangle")
-                    .foregroundStyle(PowerMonitorTheme.tertiary)
-
-                Spacer()
-
-                Text("电源监控")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundStyle(.white)
-
-                Spacer()
-
-                HStack(spacing: 10) {
-                    Button {
-                        store.refreshNow()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .foregroundStyle(PowerMonitorTheme.tertiary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("立即刷新当前电源数据。")
-
-                    Button {
-                        showingSettings = true
-                    } label: {
-                        Image(systemName: "gearshape")
-                            .foregroundStyle(PowerMonitorTheme.tertiary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("打开设置。")
-                }
-            }
-
-            HStack(alignment: .bottom, spacing: 10) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(headerTime)
-                        .font(.system(size: 30, weight: .light, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundStyle(.white)
-                    Text(headerSubtitle)
-                        .font(.system(size: 9, weight: .semibold))
-                        .tracking(1.6)
-                        .foregroundStyle(PowerMonitorTheme.accent)
-                        .help("充电时显示预计充满时间，放电时显示预计剩余使用时间。")
-                }
-
-                Spacer()
-
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text(store.latestSnapshot.map { PowerFormatting.percent($0.batteryLevel) } ?? "--%")
-                        .font(.system(size: 25, weight: .bold, design: .rounded))
-                        .foregroundStyle(PowerMonitorTheme.green)
-                        .monospacedDigit()
-                    Text(store.latestSnapshot?.displayStatusText ?? "等待采样")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(PowerMonitorTheme.tertiary)
-                }
-            }
-
-            HStack(spacing: 6) {
-                HeaderCapsule(title: "系统输入", value: PowerFormatting.watts(store.latestSnapshot?.systemPowerWatts))
-                    .help("当前整机输入功率，反映系统这一刻大概正在消耗多少功率。")
-                HeaderCapsule(title: "电池电流", value: PowerFormatting.amps(fromMilliamps: store.latestSnapshot?.amperageMilliamps))
-                    .help("电池侧即时电流。")
-                HeaderCapsule(title: "适配器额定", value: store.latestSnapshot?.adapterWatts.map { "\($0)W" } ?? "--")
-                    .help("适配器协商到的最大供电能力。本机当前是 65W，不代表系统此刻真的用到 65W。")
+                Reading(title: "电池电流", value: PowerFormatting.amps(fromMilliamps: snapshot?.amperageMilliamps))
+                Reading(title: "电池电压", value: PowerFormatting.volts(fromMillivolts: snapshot?.voltageMillivolts))
+                Reading(title: "适配器额定", value: snapshot?.adapterWatts.map { "\($0) W" } ?? "—")
+                    .help("适配器的协商功率上限")
             }
         }
-        .padding(10)
-        .background(PowerMonitorTheme.cardBackground)
-        .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(PowerMonitorTheme.cardBorder))
-        .clipShape(RoundedRectangle(cornerRadius: 18))
+        .padding(14)
+        .background(LinearGradient(colors: [chargeColor.opacity(0.105), Theme.accent.opacity(0.06)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing), in: RoundedRectangle(cornerRadius: 17))
+        .overlay(RoundedRectangle(cornerRadius: 17).strokeBorder(Theme.cardBorder))
     }
 
-    private var chartSection: some View {
-        let visibleMetrics = ChartMetric.allCases.filter { selectedChartMetrics.contains($0) }
-
-        return SectionCard(title: "趋势图") {
-            VStack(spacing: 7) {
-                CompactSegmentedControl(selection: $selectedRange, items: ChartTimeRange.allCases)
-                metricSelectionRow
-
-                ForEach(Array(visibleMetrics.enumerated()), id: \.element) { index, metric in
-                    MetricTrendSection(
-                        metric: metric,
-                        series: store.chartSeries(for: metric, range: selectedRange),
-                        range: selectedRange,
-                        showsXAxis: index == visibleMetrics.count - 1
-                    )
-                }
-            }
-        }
+    private var headlinePower: Double? {
+        guard let snapshot = store.latestSnapshot else { return nil }
+        if snapshot.source == .battery { return snapshot.batteryFlowWatts.map { max(0, -$0) } }
+        return snapshot.systemPowerWatts
     }
 
-    private var summaryGridSection: some View {
-        SectionCard(title: "关键读数") {
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 6) {
-                DetailMetricCard(title: "设计容量", value: PowerFormatting.milliampHours(store.latestSnapshot?.designCapacity))
-                    .help("电池出厂设计容量。")
-                DetailMetricCard(title: "满充容量", value: PowerFormatting.milliampHours(store.latestSnapshot?.fullChargeCapacity))
-                    .help("电池当前实际满充容量。")
-                DetailMetricCard(title: "实际循环", value: store.latestSnapshot?.cycleCount.map(String.init) ?? "--")
-                    .help("当前实际循环次数。")
-                DetailMetricCard(title: "健康度", value: PowerFormatting.health(store.latestSnapshot?.batteryHealthRatio))
-                    .help("系统最大容量百分比或容量比值。")
-                DetailMetricCard(title: "电池电压", value: PowerFormatting.volts(fromMillivolts: store.latestSnapshot?.voltageMillivolts))
-                    .help("当前电池包电压。")
-                DetailMetricCard(title: "温度", value: PowerFormatting.temperature(store.latestSnapshot?.temperatureCelsius))
-                    .help("当前电池温度。")
-                DetailMetricCard(title: "CPU/GPU/ANE", value: subsystemSummary)
-                    .help("需要管理员权限才能拿到精细分项功耗。")
-                DetailMetricCard(title: "充电状态", value: store.latestSnapshot?.displayStatusText ?? "--")
-                    .help("当前处于外接电源、充电中或电池供电状态。")
-            }
+    private var estimate: String {
+        guard let snapshot = store.latestSnapshot else { return "等待电源信息" }
+        if snapshot.isCharging || snapshot.source == .battery {
+            let minutes = snapshot.isCharging ? snapshot.timeToFullChargeMinutes : snapshot.timeToEmptyMinutes
+            guard let minutes, minutes > 0 else { return "暂无时间估算" }
+            return (snapshot.isCharging ? "距离充满约 " : "预计可用 ") + PowerFormatting.duration(Double(minutes) * 60)
         }
-    }
-
-    private var processSection: some View {
-        SectionCard(title: "较耗电应用") {
-            VStack(spacing: 6) {
-                ForEach(Array(store.topProcesses.prefix(4))) { process in
-                    ProcessEnergyRow(process: process)
-                }
-
-                HStack(spacing: 6) {
-                    InlineInfoPill(label: "会话", value: PowerFormatting.duration(store.sessionSummary?.elapsed ?? 0))
-                        .help("当前电源会话时长。")
-                    InlineInfoPill(label: "开始", value: store.sessionSummary.map { PowerFormatting.clockTime($0.startedAt) } ?? "--:--")
-                        .help("当前会话开始时间。")
-                    InlineInfoPill(label: "电量变化", value: store.sessionSummary.map { PowerFormatting.signedPercent($0.batteryPercentDelta) } ?? "--")
-                        .help("当前会话的净电量变化。")
-                }
-            }
+        if let session = store.sessionSummary {
+            return "本次连接 " + PowerFormatting.duration(session.elapsed)
         }
-    }
-
-    private var footerSection: some View {
-        SectionCard(title: "电池健康与说明") {
-            VStack(spacing: 6) {
-                HStack(spacing: 6) {
-                    InlineInfoPill(label: "状态", value: store.latestSnapshot?.batteryHealthState ?? "正常")
-                        .help("系统给出的电池健康状态。")
-                    InlineInfoPill(label: "序列号", value: store.latestSnapshot?.hardwareSerialNumber ?? "不可用")
-                        .help("电池硬件序列号。")
-                    InlineInfoPill(label: "设计循环", value: store.latestSnapshot?.designCycleCount.map(String.init) ?? "--")
-                        .help("公开电源字典里的设计循环指标，不等于实际循环次数。")
-                }
-
-                HStack {
-                    Text("数据源")
-                        .foregroundStyle(PowerMonitorTheme.muted)
-                    Spacer()
-                    Text("IOPowerSources / ioreg / system_profiler")
-                        .foregroundStyle(PowerMonitorTheme.secondary)
-                }
-                .font(.system(size: 10, weight: .medium))
-
-                HStack {
-                    Text("更新")
-                        .foregroundStyle(PowerMonitorTheme.muted)
-                    Spacer()
-                    Text(store.lastUpdatedText)
-                        .foregroundStyle(PowerMonitorTheme.secondary)
-                }
-                .font(.system(size: 10, weight: .medium))
-
-                if let error = store.lastErrorMessage {
-                    Text(error)
-                        .font(.system(size: 10))
-                        .foregroundStyle(PowerMonitorTheme.red)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
-        }
-    }
-
-    private var headerTime: String {
-        guard let snapshot = store.latestSnapshot else {
-            return "--:--"
-        }
-
-        if snapshot.source == .acPower && snapshot.isCharging {
-            return PowerFormatting.timeString(minutes: snapshot.timeToFullChargeMinutes)
-        }
-
-        return PowerFormatting.timeString(minutes: snapshot.timeToEmptyMinutes)
-    }
-
-    private var headerSubtitle: String {
-        guard let snapshot = store.latestSnapshot else {
-            return "等待首次采样"
-        }
-
-        if snapshot.source == .acPower && snapshot.isCharging {
-            return "预计充满时间"
-        }
-
-        if snapshot.source == .acPower && snapshot.isCharged {
-            return "电池已充满"
-        }
-
-        return "预计剩余时间"
-    }
-
-    private var metricSelectionRow: some View {
-        HStack(spacing: 4) {
-            ForEach(ChartMetric.allCases) { metric in
-                Button {
-                    toggleChartMetric(metric)
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: selectedChartMetrics.contains(metric) ? "checkmark.circle.fill" : "circle")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text(metric.title)
-                            .font(.system(size: 10, weight: .semibold))
-                    }
-                    .foregroundStyle(selectedChartMetrics.contains(metric) ? .white : PowerMonitorTheme.tertiary)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
-                    .background(selectedChartMetrics.contains(metric) ? PowerMonitorTheme.accent : Color.white.opacity(0.04))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(4)
-        .background(Color.white.opacity(0.04))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-        .help("勾选后会在同一时间范围内同时显示多个指标，不再来回切换。")
-    }
-
-    private func toggleChartMetric(_ metric: ChartMetric) {
-        if selectedChartMetrics.contains(metric) {
-            if selectedChartMetrics.count > 1 {
-                selectedChartMetrics.remove(metric)
-            }
-        } else {
-            selectedChartMetrics.insert(metric)
-        }
-    }
-
-    private var subsystemSummary: String {
-        if let snapshot = store.latestSnapshot,
-           let cpu = snapshot.cpuPowerWatts,
-           let gpu = snapshot.gpuPowerWatts,
-           let ane = snapshot.anePowerWatts {
-            return String(format: "%.1f/%.1f/%.1fW", cpu, gpu, ane)
-        }
-
-        return "需授权"
+        return "暂无会话数据"
     }
 }
 
-private struct HeaderCapsule: View {
+private struct Trends: View {
+    @ObservedObject var store: PowerMonitorStore
+    @ObservedObject var preferences: PanelPreferences
+    @Binding var analysis: Bool
+    @State private var hovered: Int?
+
+    var body: some View {
+        VStack(spacing: 9) {
+            HStack {
+                Button { analysis = true } label: {
+                    Label("续航分析", systemImage: "chart.bar.xaxis").font(.headline)
+                }
+                .buttonStyle(.borderless).help("查看掉电时段、应用排行或导出 CSV")
+                .disabled(store.loadingHistory)
+                Spacer()
+                Picker("时间范围", selection: $preferences.range) {
+                    ForEach(ChartTimeRange.allCases) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.segmented).tint(Color(red: 0.1, green: 0.38, blue: 0.61)).labelsHidden().frame(width: 212)
+                .onChange(of: preferences.range) { _ in hovered = nil }
+            }
+            HStack(spacing: 8) {
+                ForEach(ChartMetric.allCases) { metric in
+                    let selected = preferences.metrics.contains(metric)
+                    Button {
+                        if selected {
+                            if preferences.metrics.count > 1 { preferences.metrics.remove(metric) }
+                        } else { preferences.metrics.insert(metric) }
+                        hovered = nil
+                    } label: {
+                        Label(metric.title, systemImage: selected ? "checkmark.circle.fill" : "circle")
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(selected ? Theme.accent : Theme.tertiary)
+                            .frame(maxWidth: .infinity, minHeight: 27)
+                            .background(selected ? Theme.accent.opacity(0.13) : Theme.sectionBackground, in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                    .help(selected && preferences.metrics.count == 1 ? "至少保留一项" : "显示或隐藏\(metric.title)趋势")
+                }
+            }
+
+            if store.loadingHistory {
+                ProgressView().controlSize(.small).frame(height: 240)
+            } else {
+                let metrics = ChartMetric.allCases.filter { preferences.metrics.contains($0) }
+                ForEach(metrics) { metric in
+                    PowerTrendChart(series: store.chartSeries(for: metric, range: preferences.range), metric: metric,
+                                    range: preferences.range, end: store.chartEnd, showsXAxis: metric == metrics.last,
+                                    hovered: $hovered)
+                }
+            }
+        }
+        .padding(14)
+        .background(Theme.sectionBackground, in: RoundedRectangle(cornerRadius: 16))
+    }
+}
+
+struct Reading: View {
     let title: String
     let value: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Text(title)
-                .font(.system(size: 8, weight: .medium))
-                .foregroundStyle(PowerMonitorTheme.muted)
-            Text(value)
-                .font(.system(size: 12, weight: .semibold, design: .rounded))
-                .foregroundStyle(PowerMonitorTheme.secondary)
-                .monospacedDigit()
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.caption).foregroundStyle(Theme.tertiary)
+            Text(value).font(.system(size: 14, weight: .semibold, design: .rounded))
+                .monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 7)
-        .background(Color.white.opacity(0.05))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .accessibilityElement(children: .combine)
     }
 }
 
-private struct CompactSegmentedControl<Item: Identifiable & Hashable>: View where Item: CustomStringConvertible {
-    @Binding var selection: Item
-    let items: [Item]
+private struct PowerDetails: View {
+    @State private var revealSerial = false
+    @ObservedObject var store: PowerMonitorStore
 
     var body: some View {
-        HStack(spacing: 4) {
-            ForEach(items, id: \.self) { item in
-                Button {
-                    selection = item
-                } label: {
-                    Text(item.description)
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(selection == item ? .white : PowerMonitorTheme.tertiary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 5)
-                        .background(selection == item ? PowerMonitorTheme.accent : Color.white.opacity(0.04))
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(4)
-        .background(Color.white.opacity(0.04))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-    }
-}
-
-private struct MetricTrendSection: View {
-    let metric: ChartMetric
-    let series: [PowerChartSeries]
-    let range: ChartTimeRange
-    let showsXAxis: Bool
-
-    var body: some View {
-        VStack(spacing: 6) {
-            HStack(alignment: .firstTextBaseline) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(metric.title)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(PowerMonitorTheme.secondary)
-                    Text(metric.subtitle)
-                        .font(.system(size: 9, weight: .medium))
-                        .foregroundStyle(PowerMonitorTheme.muted)
-                }
-
-                Spacer()
-
-                Text(metricHelpLabel)
-                    .font(.system(size: 9, weight: .medium))
-                    .foregroundStyle(PowerMonitorTheme.tertiary)
-            }
-
-            HStack(spacing: 4) {
-                ForEach(series) { series in
-                    ChartSeriesValuePill(series: series)
+        let snapshot = store.latestSnapshot
+        let session = store.sessionSummary
+        VStack(spacing: 12) {
+            SectionCard(title: session?.title ?? "当前会话") {
+                HStack {
+                    Reading(title: "会话时长", value: session.map { PowerFormatting.duration($0.elapsed) } ?? "—")
+                    Reading(title: "开始时间", value: session.map { PowerFormatting.clockTime($0.startedAt) } ?? "—")
+                    Reading(title: "电量变化", value: session.map { PowerFormatting.signedPercent($0.batteryPercentDelta) } ?? "—")
                 }
             }
-
-            PowerTrendChart(series: series, metric: metric, range: range, showsXAxis: showsXAxis)
-                .help(metricHelpText)
-        }
-        .padding(8)
-        .background(Color.white.opacity(0.045))
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-    }
-
-    private var metricHelpLabel: String {
-        switch metric {
-        case .power:
-            return "输入 / 输出"
-        case .batteryLevel:
-            return "剩余容量"
-        case .chargeRate:
-            return "充 / 放电"
-        }
-    }
-
-    private var metricHelpText: String {
-        switch metric {
-        case .power:
-            return "同时显示系统输入、电池输出和电池回充，便于看清功率到底从哪里来、流向哪里去。"
-        case .batteryLevel:
-            return "显示电池百分比变化，和功耗、电流时间轴保持一致。"
-        case .chargeRate:
-            return "同时显示充电电流和放电电流，避免把正负方向混在一条线上。"
-        }
-    }
-}
-
-private struct ChartSeriesValuePill: View {
-    let series: PowerChartSeries
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 4) {
-                Circle()
-                    .fill(indicatorColor)
-                    .frame(width: 6, height: 6)
-                Text(series.title)
-                    .font(.system(size: 8, weight: .medium))
-                    .foregroundStyle(PowerMonitorTheme.muted)
+            SectionCard(title: "电池健康") {
+                HStack {
+                    Reading(title: store.maximumCapacity == nil ? "容量比" : "最大容量",
+                            value: store.maximumCapacity.map { PowerFormatting.plainPercent($0) } ?? PowerFormatting.health(snapshot?.batteryHealthRatio))
+                        .help("优先显示系统报告的最大容量，容量比按满充容量与设计容量计算。")
+                    Reading(title: "循环次数", value: snapshot?.cycleCount.map(String.init) ?? "—")
+                    Reading(title: "电池温度", value: PowerFormatting.temperature(snapshot?.temperatureCelsius))
+                }
+                Divider()
+                HStack {
+                    Reading(title: "设计容量", value: PowerFormatting.milliampHours(snapshot?.designCapacity))
+                    Reading(title: "满充容量", value: PowerFormatting.milliampHours(snapshot?.fullChargeCapacity))
+                    Reading(title: "设计循环", value: snapshot?.designCycleCount.map(String.init) ?? "—")
+                }
+                HStack {
+                    Text("健康状态  \(snapshot?.batteryHealthState ?? "—")")
+                    Spacer()
+                    if let serial = snapshot?.hardwareSerialNumber {
+                        if revealSerial { Text(serial).textSelection(.enabled) }
+                        Button(revealSerial ? "隐藏" : "显示序列号") { revealSerial.toggle() }
+                            .buttonStyle(.link)
+                    } else {
+                        Text("序列号  —")
+                    }
+                }.font(.caption).foregroundStyle(Theme.tertiary)
             }
-            Text(series.metric.formatValue(series.latestValue))
-                .font(.system(size: 11, weight: .semibold, design: .rounded))
-                .foregroundStyle(PowerMonitorTheme.secondary)
-                .monospacedDigit()
-                .lineLimit(1)
+            .id("health")
+            .whenInView { store.loadHealth() }
+            SectionCard(title: "应用能耗") {
+                HStack {
+                    Text(store.scanning ? "测量中…" : store.scanDate.map { PowerFormatting.clockTime($0) } ?? "—")
+                        .font(.callout).foregroundStyle(Theme.tertiary)
+                    Spacer()
+                    Button { store.scanProcesses() } label: {
+                        Label("重新测量", systemImage: "arrow.clockwise").labelStyle(.iconOnly)
+                    }
+                    .help("重新测量应用能耗").disabled(store.scanning)
+                }
+                if let error = store.scanError { Text(error).foregroundStyle(Theme.orange) }
+                ForEach(store.topProcesses) { process in
+                    HStack {
+                        Text(process.command).lineLimit(1).truncationMode(.middle)
+                        Spacer()
+                        Text(process.primaryScoreText).foregroundStyle(Theme.accent)
+                        Text(process.memoryText).foregroundStyle(Theme.tertiary).frame(width: 48, alignment: .trailing)
+                    }
+                    .font(.callout.monospacedDigit())
+                    .help("PID \(process.pid)  ·  CPU \(String(format: "%.1f%%", process.cpuPercent))  ·  内存 \(process.memoryText)")
+                }
+            }
+            .id("apps")
+            .whenInView { store.loadProcesses() }
+            SectionCard(title: "芯片功耗") {
+                HStack {
+                    Reading(title: "CPU", value: PowerFormatting.watts(store.subsystem?.cpuWatts))
+                    Reading(title: "GPU", value: PowerFormatting.watts(store.subsystem?.gpuWatts))
+                    Reading(title: "ANE", value: PowerFormatting.watts(store.subsystem?.aneWatts))
+                }
+                SubsystemAction(store: store)
+            }
+            .whenInView { store.loadSubsystem() }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 7)
-        .padding(.vertical, 6)
-        .background(Color.white.opacity(0.045))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
     }
+}
 
-    private var indicatorColor: Color {
-        switch series.id {
-        case .systemInputPower, .batteryLevel:
-            return PowerMonitorTheme.accent
-        case .batteryDischargePower:
-            return Color(red: 1.00, green: 0.66, blue: 0.21)
-        case .batteryChargePower:
-            return PowerMonitorTheme.green
-        case .batteryDischargeCurrent:
-            return PowerMonitorTheme.red
-        case .batteryChargeCurrent:
-            return Color(red: 0.26, green: 0.78, blue: 0.94)
+private extension View {
+    func whenInView(_ action: @escaping () -> Void) -> some View {
+        background {
+            GeometryReader { geometry in
+                let frame = geometry.frame(in: .named("dashboard"))
+                let visible = frame.minY < AppConstants.panelHeight - 64 && frame.maxY > 20
+                Color.clear.task(id: visible) {
+                    // Initial layout and fast scrolling can briefly expose a section.
+                    guard visible else { return }
+                    do {
+                        try await Task.sleep(for: .milliseconds(350))
+                        try Task.checkCancellation()
+                        action()
+                    } catch { return }
+                }
+            }
         }
     }
 }
 
-private struct InlineInfoPill: View {
-    let label: String
-    let value: String
-
+private struct SubsystemAction: View {
+    @ObservedObject var store: PowerMonitorStore
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label)
-                .font(.system(size: 8, weight: .medium))
-                .foregroundStyle(PowerMonitorTheme.muted)
-            Text(value)
-                .font(.system(size: 12, weight: .semibold, design: .rounded))
-                .foregroundStyle(PowerMonitorTheme.secondary)
-                .monospacedDigit()
-                .lineLimit(1)
+        HStack {
+            if let date = store.subsystemDate {
+                Text(PowerFormatting.clockTime(date)).font(.callout).foregroundStyle(Theme.tertiary)
+            }
+            Spacer()
+            Button { store.sampleSubsystem() } label: {
+                Label(store.samplingSubsystem ? "读取中…" : "授权采样", systemImage: "lock")
+            }
+            .disabled(store.samplingSubsystem)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 7)
-        .background(Color.white.opacity(0.05))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-    }
-}
-
-private struct ProcessEnergyRow: View {
-    let process: ProcessEnergyStat
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Text(process.command)
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(PowerMonitorTheme.secondary)
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            Text(process.primaryScoreText)
-                .font(.system(size: 10, weight: .semibold, design: .rounded))
-                .foregroundStyle(PowerMonitorTheme.secondary)
-                .monospacedDigit()
-                .frame(width: 76, alignment: .trailing)
-
-            Text(process.memoryText)
-                .font(.system(size: 9, weight: .medium, design: .rounded))
-                .foregroundStyle(PowerMonitorTheme.muted)
-                .frame(width: 42, alignment: .trailing)
-        }
-        .help("PID \(process.pid) · CPU \(String(format: "%.1f%%", process.cpuPercent)) · POWER \(String(format: "%.1f", process.powerScore)) · 内存 \(process.memoryText)")
+        if let error = store.subsystemError { Text(error).font(.caption).foregroundStyle(Theme.orange) }
     }
 }
 
 private struct SettingsView: View {
     @ObservedObject var store: PowerMonitorStore
-    @ObservedObject private var runtimeSettings = AppRuntimeSettings.shared
+    @ObservedObject private var runtime = AppRuntimeSettings.shared
     @AppStorage(PowermetricsSubsystemPowerProvider.autoAttemptDefaultsKey) private var autoAttempt = false
-    @Environment(\.dismiss) private var dismiss
+
+    private func switchRow(_ title: String, _ symbol: String, isOn: Binding<Bool>) -> some View {
+        HStack {
+            Label(title, systemImage: symbol)
+            Spacer()
+            Toggle(title, isOn: isOn).labelsHidden().toggleStyle(.switch)
+        }
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("设置")
-                    .font(.system(size: 18, weight: .bold))
-                Spacer()
-                Button("关闭") {
-                    dismiss()
-                }
-                .buttonStyle(.bordered)
+        SectionCard(title: "通用") {
+            switchRow("登录时自动启动", "person.crop.circle", isOn: Binding(get: { runtime.launchAtLoginEnabled }, set: { runtime.setLaunchAtLogin(enabled: $0) }))
+                .help(runtime.launchAtLoginDetailText)
+            if let error = runtime.launchAtLoginErrorMessage {
+                Text(error).font(.callout).foregroundStyle(Theme.orange)
+            } else if runtime.launchAtLoginStatusText == "待系统批准" {
+                Text(runtime.launchAtLoginDetailText).font(.callout).foregroundStyle(Theme.orange)
             }
-
-            VStack(alignment: .leading, spacing: 8) {
-                Toggle(
-                    "后台保活（保持状态栏常驻）",
-                    isOn: Binding(
-                        get: { runtimeSettings.backgroundKeepAliveEnabled },
-                        set: { runtimeSettings.setBackgroundKeepAlive(enabled: $0) }
-                    )
-                )
-                .help("开启后，应用会向系统声明自己不应被自动或突然终止。不会阻止系统睡眠，也不会额外持续提权。")
-
-                Text(runtimeSettings.backgroundKeepAliveEnabled
-                     ? "当前已启用后台保活，应用会更偏向保持状态栏常驻。"
-                     : "当前未启用后台保活，系统可在合适时机自动终止空闲应用。")
-                    .font(.system(size: 11))
-                    .foregroundStyle(PowerMonitorTheme.tertiary)
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                Toggle(
-                    "开机自动启动",
-                    isOn: Binding(
-                        get: { runtimeSettings.launchAtLoginEnabled },
-                        set: { runtimeSettings.setLaunchAtLogin(enabled: $0) }
-                    )
-                )
-                .help("开启后，登录当前用户时会自动启动本应用。该功能仅在打包后的 .app 中可用。")
-
-                HStack {
-                    Text("当前状态")
-                        .foregroundStyle(PowerMonitorTheme.muted)
-                    Spacer()
-                    Text(runtimeSettings.launchAtLoginStatusText)
-                        .foregroundStyle(runtimeSettings.launchAtLoginEnabled ? PowerMonitorTheme.green : PowerMonitorTheme.secondary)
-                }
-                .font(.system(size: 11, weight: .medium))
-
-                Text(runtimeSettings.launchAtLoginDetailText)
-                    .font(.system(size: 11))
-                    .foregroundStyle(PowerMonitorTheme.tertiary)
-
-                if let loginItemError = runtimeSettings.launchAtLoginErrorMessage {
-                    Text(loginItemError)
-                        .font(.system(size: 11))
-                        .foregroundStyle(PowerMonitorTheme.red)
-                }
-            }
-
-            Toggle("自动尝试无密码 sudo 获取 SoC 分项功耗", isOn: $autoAttempt)
-                .help("开启后，应用会在后台尝试用无密码 sudo 读取 powermetrics。如果系统没有配置 NOPASSWD，这条路径仍然会失败。")
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("管理员采样")
-                    .font(.system(size: 13, weight: .semibold))
-                Text("点击下面按钮会调用系统管理员鉴权弹窗，读取一次 CPU / GPU / ANE 分项功耗。")
-                    .font(.system(size: 11))
-                    .foregroundStyle(PowerMonitorTheme.tertiary)
-                Button("运行管理员权限采样") {
-                    store.requestPrivilegedSubsystemSample()
-                }
-                .buttonStyle(.borderedProminent)
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("说明")
-                    .font(.system(size: 13, weight: .semibold))
-                Text("适配器额定功率表示供电上限，系统输入功率表示当前整机真实消耗。两者不是同一个概念。")
-                Text("设计循环是公开电源字典里的设计指标，实际循环次数来自系统电池统计。")
-            }
-            .font(.system(size: 11))
-            .foregroundStyle(PowerMonitorTheme.tertiary)
-
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("项目")
-                        .font(.system(size: 13, weight: .semibold))
-                    Spacer()
-                    Text("v\(AppConstants.appVersion)")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(PowerMonitorTheme.tertiary)
-                }
-
-                HStack(spacing: 10) {
-                    Button("GitHub") {
-                        AppControlActions.openRepository()
-                    }
-                    .buttonStyle(.bordered)
-                    .help("打开项目 GitHub 仓库。")
-
-                    Button("最新 Release") {
-                        AppControlActions.openLatestRelease()
-                    }
-                    .buttonStyle(.bordered)
-                    .help("打开最新版本下载页。")
-
-                    Spacer()
-
-                    Button("退出应用") {
-                        AppControlActions.quitApplication()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(PowerMonitorTheme.red)
-                    .help("退出状态栏应用并结束后台运行。")
-                }
-            }
-
-            Spacer()
+            Divider()
+            switchRow("保持菜单栏常驻", "menubar.rectangle", isOn: Binding(get: { runtime.backgroundKeepAliveEnabled }, set: { runtime.setBackgroundKeepAlive(enabled: $0) }))
+                .help("减少系统自动终止应用的机会，允许 Mac 正常睡眠。")
         }
-        .padding(18)
-        .frame(width: 430, height: 470)
+        .onAppear { runtime.refreshLaunchAtLoginStatus() }
+
+        SectionCard(title: "芯片功耗") {
+            switchRow("查看时尝试免密 sudo 采样", "cpu", isOn: $autoAttempt)
+                .help("仅当芯片功耗区域可见时尝试，需已配置免密 sudo。")
+            Divider()
+            SubsystemAction(store: store)
+            if let metrics = store.subsystem {
+                HStack {
+                    Reading(title: "CPU", value: PowerFormatting.watts(metrics.cpuWatts))
+                    Reading(title: "GPU", value: PowerFormatting.watts(metrics.gpuWatts))
+                    Reading(title: "ANE", value: PowerFormatting.watts(metrics.aneWatts))
+                }
+            }
+        }
+        SectionCard(title: "历史记录") {
+            switchRow("记录应用活动", "chart.bar.xaxis", isOn: Binding(
+                get: { store.recordActivity }, set: { store.setActivityRecording($0) }
+            ))
+            .help("记录应用名称、CPU 用时、写入量和中断唤醒次数。")
+            Divider()
+            switchRow("保存到本机", "internaldrive", isOn: Binding(
+                get: { store.recordHistory }, set: { store.setHistoryRecording($0) }
+            ))
+            .help("关闭后仅在内存中记录新样本，现有文件保留。")
+            Divider()
+            HStack {
+                Reading(title: "采样间隔", value: "5 分钟")
+                Reading(title: "合并写入", value: store.recordHistory ? "30 分钟" : "已关闭")
+                Reading(title: "保留时间", value: "10 天")
+            }
+            .help("切换电源和唤醒时更新，睡眠和正常退出时补存。数据来自 IOPowerSources 与 IOKit。")
+        }
+        HStack {
+            Button("GitHub", action: AppControlActions.openRepository)
+            Button("最新版本", action: AppControlActions.openLatestRelease)
+            Spacer()
+            Button(action: AppControlActions.quitApplication) {
+                Label("退出应用", systemImage: "power")
+            }.keyboardShortcut("q")
+        }.padding(.horizontal, 4)
     }
-}
-
-extension ChartMetric: CustomStringConvertible {
-    var description: String { title }
-}
-
-extension ChartTimeRange: CustomStringConvertible {
-    var description: String { title }
 }

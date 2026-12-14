@@ -19,9 +19,7 @@ Compact glass panel. No fake data.
 [![Swift](https://img.shields.io/badge/Swift-6.2-f05138?style=for-the-badge)](https://www.swift.org/)
 [![License](https://img.shields.io/github/license/LCYLYM/MacoPowerMonitor?style=for-the-badge)](LICENSE)
 
-[Download Latest Release](https://github.com/LCYLYM/MacoPowerMonitor/releases/latest) • [DMG Installer](https://github.com/LCYLYM/MacoPowerMonitor/releases/latest/download/MacoPowerMonitor-v0.3.0-macos.dmg) • [ZIP Package](https://github.com/LCYLYM/MacoPowerMonitor/releases/latest/download/MacoPowerMonitor-v0.3.0-macos.zip) • [Report Bug](https://github.com/LCYLYM/MacoPowerMonitor/issues/new?template=bug_report.md) • [Request Feature](https://github.com/LCYLYM/MacoPowerMonitor/issues/new?template=feature_request.md)
-
-<img src="docs/images/6.png" alt="Maco Power Monitor poster" width="420" />
+[Download Latest Release](https://github.com/LCYLYM/MacoPowerMonitor/releases/latest) • [DMG Installer](https://github.com/LCYLYM/MacoPowerMonitor/releases/latest/download/MacoPowerMonitor-v0.4.0-macos.dmg) • [ZIP Package](https://github.com/LCYLYM/MacoPowerMonitor/releases/latest/download/MacoPowerMonitor-v0.4.0-macos.zip) • [Report Bug](https://github.com/LCYLYM/MacoPowerMonitor/issues/new?template=bug_report.md) • [Request Feature](https://github.com/LCYLYM/MacoPowerMonitor/issues/new?template=feature_request.md)
 
 </div>
 
@@ -29,7 +27,7 @@ Compact glass panel. No fake data.
 
 ## English
 
-Maco Power Monitor is a lightweight macOS status bar utility that helps you understand where your battery and power budget are going in real time.
+Click the menu bar battery to check power, charge and remaining time. Scroll for battery health, session changes and app energy use. The grid and heart buttons jump to apps and battery health. Click the title to return to the top.
 
 It focuses on three things:
 
@@ -39,9 +37,11 @@ It focuses on three things:
 
 ### Preview
 
+Panel shown with example data.
+
 <p align="center">
   <img src="docs/images/overview.png" alt="Overview screenshot" width="380" />
-  <img src="docs/images/charts.png" alt="Charts screenshot" width="380" />
+  <img src="docs/images/analysis.png" alt="Battery analysis screenshot" width="380" />
 </p>
 
 ### Why It Feels Different
@@ -73,7 +73,7 @@ It focuses on three things:
 #### Option 1: Install with the DMG
 
 1. Open [Latest Release](https://github.com/LCYLYM/MacoPowerMonitor/releases/latest)
-2. Download `MacoPowerMonitor-v0.3.0-macos.dmg`
+2. Download `MacoPowerMonitor-v0.4.0-macos.dmg`
 3. Open the DMG
 4. Drag `MacoPowerMonitor.app` into `Applications`
 5. Launch the app from `Applications` or Spotlight
@@ -81,7 +81,7 @@ It focuses on three things:
 #### Option 2: Download the ZIP
 
 1. Open [Latest Release](https://github.com/LCYLYM/MacoPowerMonitor/releases/latest)
-2. Download `MacoPowerMonitor-v0.3.0-macos.zip`
+2. Download `MacoPowerMonitor-v0.4.0-macos.zip`
 3. Unzip it
 4. Move `MacoPowerMonitor.app` into `Applications`
 5. Launch the app and click the menu bar icon
@@ -118,20 +118,38 @@ To create the same release-style DMG, ZIP and checksum files used for GitHub Rel
 ./scripts/build_release_assets.sh
 ```
 
+### Find a battery drain
+
+Open **续航分析** and select battery or external power. Pick the last hour, 24 hours or ten days, then select an hour to compare apps during that period. Battery hours are ordered by percentage points lost. Use the export button to save the current selection as CSV.
+
+- Average CPU uses one core as 100%. Disk writes and interrupt wakeups are separate counters. These help identify activity that coincides with drain. They cannot assign exact watts to an app.
+- Approximately every five minutes, the app reads accessible process counters and groups helpers under the outer app name. A process that exits between measurements can be missed. Protected processes may be unavailable. Historical v0.3 data has no app counters.
+- The hourly view assigns intervals to their ending hour. Sleep, source changes and long gaps break measurements. The timer stops for sleep, and the app holds no sleep-prevention assertion.
+- **记录应用活动** controls new local activity logging. Compressed records include names, CPU time, write bytes and interrupt wakeups. Paths, command arguments and hardware serial numbers are excluded. CSV exports include app names.
+
+### Sampling and storage
+
+- The app samples through IOKit about every five minutes, also responding to power-source changes and wake. Open the panel or press ⌘R for a fresh reading. Hover over charts to compare averages in the same time slot.
+- Samples are buffered for about 30 minutes and appended to daily files. Sleep and normal quit drain the buffer. A crash can lose the pending batch. Disable **保存到本机** in Settings for in-memory history only. Existing files are preserved.
+- The chart window covers ten days. Fully expired daily files are removed during a later save. The legacy JSON is read only for the transition and left in place for rollback.
+- Run `./scripts/test.sh` to check storage, sampling and parsing.
+
 ### Data Sources
 
-All on-screen readings are backed by real macOS data sources.
+The monitor reads macOS power and process counters locally.
 
 - `IOPowerSources` / `IOPSGetPowerSourceDescription`
+- `proc_pid_rusage` / `proc_listallpids`
 - `IOPSCopyExternalPowerAdapterDetails`
-- `ioreg -r -c AppleSmartBattery -a`
+- `IORegistryEntryCreateCFProperties` · `AppleSmartBattery`
 - `system_profiler SPPowerDataType -json`
-- `top -l 1 -stats pid,command,cpu,mem,power`
+- `top -l 2 -s 1 -n 12 -o power -stats pid,command,cpu,mem,power`
 - `powermetrics`
 
 Notes:
 
-- `powermetrics` is only used for detailed CPU / GPU / ANE power when you explicitly trigger privileged sampling
+- Viewing app energy starts a short `top` measurement, cached for five minutes. Battery health queries `system_profiler` at most once per day per run.
+- `powermetrics` runs on manual authorization or when the chip section comes into view with passwordless sampling enabled (ten-minute cooldown).
 - The app does not fill missing fields with fabricated estimates
 
 ### What The Charts Mean
@@ -149,7 +167,7 @@ Adapter rated wattage, actual system input and battery-side flow are not the sam
 - No third-party analytics SDK
 - No cloud account requirement
 - No hidden background elevation loop
-- Local history stays on your Mac at `~/Library/Application Support/MacoPowerMonitor/power-history.json`
+- Local history uses `~/Library/Application Support/MacoPowerMonitor/trend-*.jsonl`
 
 ### Project Structure
 
@@ -197,7 +215,7 @@ Released under the [MIT License](LICENSE).
 
 ## 中文
 
-Maco Power Monitor 是一个轻量级 macOS 状态栏电源监控工具，重点是让你快速看懂电池、充电器和整机功耗到底发生了什么。
+点菜单栏电池查看功率、电量和预计时间。向下滚动可查看本次会话、电池健康、应用能耗和芯片功耗。点顶部四格或心形图标直达应用和电池，点标题回到顶部。
 
 它专注三件事：
 
@@ -207,9 +225,11 @@ Maco Power Monitor 是一个轻量级 macOS 状态栏电源监控工具，重点
 
 ### 预览
 
+截图使用示例数据。
+
 <p align="center">
   <img src="docs/images/overview.png" alt="总览截图" width="380" />
-  <img src="docs/images/charts.png" alt="图表截图" width="380" />
+  <img src="docs/images/analysis.png" alt="续航分析截图" width="380" />
 </p>
 
 ### 为什么它更值得装
@@ -241,7 +261,7 @@ Maco Power Monitor 是一个轻量级 macOS 状态栏电源监控工具，重点
 #### 方式一：使用 DMG 安装包
 
 1. 打开 [Latest Release](https://github.com/LCYLYM/MacoPowerMonitor/releases/latest)
-2. 下载 `MacoPowerMonitor-v0.3.0-macos.dmg`
+2. 下载 `MacoPowerMonitor-v0.4.0-macos.dmg`
 3. 打开 DMG
 4. 将 `MacoPowerMonitor.app` 拖动到 `Applications`
 5. 在 `Applications` 或 Spotlight 中启动应用
@@ -249,7 +269,7 @@ Maco Power Monitor 是一个轻量级 macOS 状态栏电源监控工具，重点
 #### 方式二：下载 ZIP 压缩包
 
 1. 打开 [Latest Release](https://github.com/LCYLYM/MacoPowerMonitor/releases/latest)
-2. 下载 `MacoPowerMonitor-v0.3.0-macos.zip`
+2. 下载 `MacoPowerMonitor-v0.4.0-macos.zip`
 3. 解压
 4. 将 `MacoPowerMonitor.app` 移动到 `Applications`
 5. 打开应用并点击状态栏图标
@@ -286,20 +306,38 @@ open dist/MacoPowerMonitor.dmg
 ./scripts/build_release_assets.sh
 ```
 
+### 排查续航
+
+点 **续航分析**，选择电池或外接电源，再选最近 1 小时、24 小时或 10 天。电池模式按掉电量列出时段，点某一小时可查看当时活跃的应用。右上角可导出当前选择的 CSV。
+
+- CPU 占用以单核 100% 计。写入量和中断唤醒次数独立统计。排行用于定位同时发生的活动，不能据此断定单个应用消耗了多少瓦。中断唤醒也不代表电脑从睡眠中醒来。
+- 约每 5 分钟读取可访问的进程计数，按外层应用名称归并辅助进程。权限受限的进程、两次采样间已退出的进程可能缺失。v0.3 旧数据没有进程计数。
+- 统计间隔归入结束时刻所在的小时。切换电源、睡眠和长时间断档会中断统计。睡眠时停采，唤醒后重新建立基线，不申请阻止系统睡眠的电源断言。
+- 设置中的「记录应用活动」控制后续记录。压缩保存应用名、CPU 用时、写入字节数与中断唤醒次数。新记录不保存路径、命令行参数和设备序列号。导出的 CSV 包含应用名。
+
+### 采样与存储
+
+- 常驻时约每 5 分钟通过 IOKit 采样一次，切换电源和唤醒时更新。打开面板或按 ⌘R 获取新读数。悬停图表可对照同一时段的均值。
+- 约每 30 分钟把新增记录追加到按天分开的文件，睡眠和正常退出时补存。异常退出可能丢失尚未写入的一批。关闭设置中的「保存到本机」后，新样本只在内存中保留，原文件保留。
+- 图表覆盖最近 10 天，后续保存时清理整天过期的文件。旧版 JSON 在过渡期只读，保留供回退使用。
+- 运行 `./scripts/test.sh` 验证存储、采样和解析。
+
 ### 数据来源
 
 界面中的指标都基于真实 macOS 数据源。
 
 - `IOPowerSources` / `IOPSGetPowerSourceDescription`
+- `proc_pid_rusage` / `proc_listallpids`
 - `IOPSCopyExternalPowerAdapterDetails`
-- `ioreg -r -c AppleSmartBattery -a`
+- `IORegistryEntryCreateCFProperties` · `AppleSmartBattery`
 - `system_profiler SPPowerDataType -json`
-- `top -l 1 -stats pid,command,cpu,mem,power`
+- `top -l 2 -s 1 -n 12 -o power -stats pid,command,cpu,mem,power`
 - `powermetrics`
 
 说明：
 
-- `powermetrics` 只在你主动触发管理员采样时用于补充 CPU / GPU / ANE 分项功耗
+- 查看应用能耗时短暂运行 `top`，缓存 5 分钟，可手动刷新。查看电池健康时查询 `system_profiler`，每次启动后最多每天一次。
+- 手动授权时调用 `powermetrics`。启用免密采样后，芯片功耗区域可见时还会自动尝试，两次自动尝试至少相隔 10 分钟。
 - 缺失字段不会用模拟值或伪造估算补齐
 
 ### 图表含义
@@ -317,7 +355,7 @@ open dist/MacoPowerMonitor.dmg
 - 不接入第三方分析 SDK
 - 不需要云账号
 - 不做隐藏的后台持续提权
-- 历史样本默认保存在本机：`~/Library/Application Support/MacoPowerMonitor/power-history.json`
+- 历史文件位于 `~/Library/Application Support/MacoPowerMonitor/trend-*.jsonl`
 
 ### 项目结构
 

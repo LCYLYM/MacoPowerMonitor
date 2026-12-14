@@ -1,17 +1,12 @@
 import Foundation
 import IOKit.ps
-import OSLog
 
 struct SystemPowerSnapshotCollector: PowerSnapshotCollecting {
-    private let logger = Logger(subsystem: AppConstants.subsystem, category: "collector")
-    private let supplementalProvider = SupplementalBatteryMetricsProvider.shared
-    private let subsystemPowerProvider = PowermetricsSubsystemPowerProvider.shared
-
     func readSnapshot() throws -> PowerSnapshot {
         let sourceDescription = try readPrimaryPowerSource()
         let adapter = readAdapterDetails()
-        let supplemental = supplementalProvider.currentMetrics()
-        let subsystem = subsystemPowerProvider.currentMetrics()
+        let supplemental = SupplementalBatteryMetricsProvider.currentMetrics()
+
         let batteryHealthCondition = sourceDescription.stringValue(forCKey: kIOPSBatteryHealthConditionKey)
         let batteryHealthState = sourceDescription.stringValue(forCKey: kIOPSBatteryHealthKey)
 
@@ -46,16 +41,7 @@ struct SystemPowerSnapshotCollector: PowerSnapshotCollecting {
         let adapterVoltage = adapter.intValue(forKey: "AdapterVoltage") ?? supplemental?.adapterVoltageMillivolts
         let batteryPower = supplemental?.batteryPowerWatts ?? Self.powerFrom(voltageMillivolts: voltage, amperageMilliamps: current)
 
-        let systemPower: Double?
-        if let systemInputWatts = supplemental?.systemInputWatts {
-            systemPower = systemInputWatts
-        } else if let adapterWatts, source == .acPower {
-            systemPower = Double(adapterWatts)
-        } else {
-            systemPower = batteryPower.map(abs)
-        }
-
-        let snapshot = PowerSnapshot(
+        return PowerSnapshot(
             timestamp: Date(),
             source: source,
             batteryName: sourceDescription.stringValue(forCKey: kIOPSNameKey),
@@ -66,7 +52,7 @@ struct SystemPowerSnapshotCollector: PowerSnapshotCollecting {
             fullChargeCapacity: supplemental?.fullChargeCapacityMah,
             designCycleCount: sourceDescription.intValue(forKey: "DesignCycleCount"),
             cycleCount: supplemental?.cycleCount,
-            maximumCapacityPercent: supplemental?.maximumCapacityPercent,
+            maximumCapacityPercent: nil,
             hardwareSerialNumber: sourceDescription.stringValue(forCKey: kIOPSHardwareSerialNumberKey),
             isCharging: sourceDescription.boolValue(forCKey: kIOPSIsChargingKey),
             isCharged: sourceDescription.boolValue(forCKey: kIOPSIsChargedKey),
@@ -80,16 +66,13 @@ struct SystemPowerSnapshotCollector: PowerSnapshotCollecting {
             adapterWatts: adapterWatts,
             adapterVoltageMillivolts: adapterVoltage,
             adapterCurrentMilliamps: adapterCurrent,
-            systemPowerWatts: systemPower,
+            systemPowerWatts: supplemental?.systemInputWatts,
             batteryPowerWatts: batteryPower,
-            cpuPowerWatts: subsystem.cpuWatts,
-            gpuPowerWatts: subsystem.gpuWatts,
-            anePowerWatts: subsystem.aneWatts,
-            subsystemPowerUnavailableReason: subsystem.unavailableReason
+            cpuPowerWatts: nil,
+            gpuPowerWatts: nil,
+            anePowerWatts: nil,
+            subsystemPowerUnavailableReason: nil
         )
-
-        logger.debug("Captured power snapshot at \(snapshot.timestamp, privacy: .public)")
-        return snapshot
     }
 
     private func readPrimaryPowerSource() throws -> [String: Any] {

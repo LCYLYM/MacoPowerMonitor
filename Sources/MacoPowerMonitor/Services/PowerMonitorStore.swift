@@ -3,79 +3,257 @@ import OSLog
 
 @MainActor
 final class PowerMonitorStore: ObservableObject {
+    static let shared = PowerMonitorStore()
     @Published private(set) var latestSnapshot: PowerSnapshot?
-    @Published private(set) var history: [PowerSnapshot]
     @Published private(set) var lastErrorMessage: String?
+    @Published private(set) var historyWarning: String?
+    @Published private(set) var writeWarning: String?
+    @Published private(set) var refreshing = false
+    @Published private(set) var loadingHistory = false
     @Published private(set) var topProcesses: [ProcessEnergyStat] = []
+    @Published private(set) var scanning = false
+    @Published private(set) var scanDate: Date?
+    @Published private(set) var scanError: String?
+    @Published private(set) var maximumCapacity: Double?
+    @Published private(set) var subsystem: SubsystemPowerMetrics?
+    @Published private(set) var subsystemDate: Date?
+    @Published private(set) var samplingSubsystem = false
+    @Published private(set) var subsystemError: String?
 
+    @Published private(set) var recordHistory: Bool
+    private let defaults: UserDefaults
+    private static let recordHistoryKey = "history.saveToDisk"
     private let collector: PowerSnapshotCollecting
     private let historyStore: PowerHistoryStore
-    private let scheduler: RepeatingTaskScheduler
-    private let processStatsProvider = ProcessEnergyStatsProvider.shared
-    private let subsystemPowerProvider = PowermetricsSubsystemPowerProvider.shared
+    private let writer: HistoryWriter
+    private let scheduler = RepeatingTaskScheduler(interval: AppConstants.refreshInterval, tolerance: AppConstants.refreshTolerance)
     private let logger = Logger(subsystem: AppConstants.subsystem, category: "store")
+    private var loadedHistory = false
+    private(set) var history: [HistorySample] = []
+    private var baseline: ActivityBaseline?
+    private var baselineGeneration = 0
+    @Published private(set) var activityWarning: String?
+    @Published private(set) var recordActivity: Bool
+    private static let activityKey = "history.appActivity"
+    private var cachedBuckets: (range: ChartTimeRange, buckets: [Bucket])?
+    private var lastHealthCheck: Date?
+    private var lastAutoAttempt: Date?
+    private var refreshPending = false
+    private var sleeping = false
+    private var segmentStart = true
+    private var generation = 0
+    private typealias Bucket = (timestamp: Date, snapshots: [HistorySample])
 
-    private static let maxHistoryAge: TimeInterval = 60 * 60 * 24 * 10
-    private static let maxHistoryCount = 30_000
-
-    static let shared = PowerMonitorStore.live()
-
-    static func live() -> PowerMonitorStore {
-        PowerMonitorStore(
-            collector: SystemPowerSnapshotCollector(),
-            historyStore: PowerHistoryStore(),
-            scheduler: RepeatingTaskScheduler(
-                interval: AppConstants.refreshInterval,
-                tolerance: AppConstants.refreshTolerance
-            )
-        )
-    }
-
-    init(
-        collector: PowerSnapshotCollecting,
-        historyStore: PowerHistoryStore,
-        scheduler: RepeatingTaskScheduler
-    ) {
+    init(collector: PowerSnapshotCollecting = SystemPowerSnapshotCollector(), historyStore: PowerHistoryStore = PowerHistoryStore(),
+         defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        recordActivity = defaults.object(forKey: Self.activityKey) as? Bool ?? true
+        self.recordHistory = defaults.object(forKey: Self.recordHistoryKey) as? Bool ?? true
         self.collector = collector
         self.historyStore = historyStore
-        self.scheduler = scheduler
-        self.history = historyStore.load().sorted { $0.timestamp < $1.timestamp }
-        self.latestSnapshot = self.history.last
+        self.writer = HistoryWriter(store: historyStore)
+    }
 
+    func setHistoryRecording(_ enabled: Bool) {
+        guard enabled != recordHistory else { return }
+        if !enabled { writeWarning = writer.flush() }
+        resetActivity()
+        recordHistory = enabled
+        defaults.set(enabled, forKey: Self.recordHistoryKey)
+    }
+
+    private func resetActivity() {
+        baseline = nil
+        baselineGeneration += 1
+    }
+
+    func setActivityRecording(_ enabled: Bool) {
+        resetActivity()
+        recordActivity = enabled
+        activityWarning = nil
+        defaults.set(enabled, forKey: Self.activityKey)
+    }
+
+    func start() {
+        sleeping = false
         scheduler.start { [weak self] in
-            Task { @MainActor [weak self] in
-                await self?.refresh()
-            }
+            Task { @MainActor in self?.refreshNow() }
         }
+        refreshNow()
+    }
 
-        Task {
-            await refresh()
+    func suspend() {
+        sleeping = true
+        segmentStart = true
+        resetActivity()
+        generation += 1
+        scheduler.stop()
+        if let message = writer.flush() {
+            writeWarning = message
+            logger.error("\(message, privacy: .private)")
         }
     }
 
-    deinit {
-        scheduler.stop()
+    func openPanel() {
+        if let latestSnapshot, Date().timeIntervalSince(latestSnapshot.timestamp) > 10 {
+            refreshNow()
+        } else if latestSnapshot == nil && !refreshing {
+            refreshNow()
+        }
+        guard !loadedHistory else { return }
+        loadedHistory = true
+        loadingHistory = true
+        Task {
+            let loaded = await Task.detached(priority: .userInitiated) { [historyStore] in
+                historyStore.load()
+            }.value
+            if let first = history.first {
+                history = loaded.samples.prefix { $0.timestamp < first.timestamp } + history
+            } else {
+                history = loaded.samples
+            }
+            cachedBuckets = nil
+            historyWarning = loaded.warning
+            loadingHistory = false
+        }
+    }
+
+    func loadHealth() {
+        guard !sleeping else { return }
+        if Date().timeIntervalSince(lastHealthCheck ?? .distantPast) >= 86_400 {
+            lastHealthCheck = Date()
+            Task {
+                maximumCapacity = await Task.detached(priority: .utility) {
+                    try? SupplementalBatteryMetricsProvider.maximumCapacity()
+                }.value
+            }
+        }
+    }
+
+    func loadProcesses() {
+        guard !sleeping else { return }
+        if Date().timeIntervalSince(scanDate ?? .distantPast) >= 300 && scanError == nil {
+            scanProcesses()
+        }
+    }
+
+    func loadSubsystem() {
+        guard !sleeping else { return }
+        if UserDefaults.standard.bool(forKey: PowermetricsSubsystemPowerProvider.autoAttemptDefaultsKey),
+           Date().timeIntervalSince(lastAutoAttempt ?? .distantPast) >= 600 {
+            lastAutoAttempt = Date()
+            sampleSubsystem(interactive: false)
+        }
+    }
+
+    func scanProcesses() {
+        guard !sleeping else { return }
+        guard !scanning else { return }
+        scanning = true
+        scanError = nil
+        Task {
+            defer { scanning = false }
+            do {
+                topProcesses = try await Task.detached(priority: .utility) {
+                    try ProcessEnergyStatsProvider.currentStats()
+                }.value
+                scanDate = Date()
+                if topProcesses.isEmpty { scanError = "未读到进程数据，请重试。" }
+            } catch {
+                scanError = error.localizedDescription
+            }
+        }
+    }
+
+    func sampleSubsystem(interactive: Bool = true) {
+        guard !sleeping else { return }
+        guard !samplingSubsystem else { return }
+        samplingSubsystem = true
+        subsystemError = nil
+        Task {
+            defer { samplingSubsystem = false }
+            do {
+                subsystem = try await Task.detached(priority: .utility) {
+                    let provider = PowermetricsSubsystemPowerProvider.shared
+                    return try interactive ? provider.refreshInteractively() : provider.fetchMetrics()
+                }.value
+                subsystemDate = Date()
+            } catch {
+                subsystemError = interactive ? error.localizedDescription : "自动读取失败，可手动授权采样。"
+            }
+        }
     }
 
     func refreshNow() {
-        Task {
-            await refresh()
+        guard !sleeping else { return }
+        guard !refreshing else {
+            refreshPending = true
+            return
         }
-    }
-
-    func requestPrivilegedSubsystemSample() {
+        refreshing = true
+        let current = generation
         Task {
+            defer {
+                refreshing = false
+                if refreshPending {
+                    refreshPending = false
+                    refreshNow()
+                }
+            }
             do {
-                let provider = subsystemPowerProvider
-                _ = try await Task.detached(priority: .userInitiated) {
-                    try provider.refreshInteractively()
+                let snapshot = try await Task.detached(priority: .utility) { [collector] in
+                    try collector.readSnapshot()
                 }.value
-                await refresh()
+                guard generation == current else { return }
+                lastErrorMessage = nil
+                if baseline?.source != snapshot.source { resetActivity() }
+                let elapsed = snapshot.timestamp.timeIntervalSince(baseline?.date ?? .distantPast)
+                var payload: Data?
+                if recordActivity && (elapsed >= AppConstants.refreshInterval - AppConstants.refreshTolerance || elapsed < 0) {
+                    let revision = baselineGeneration
+                    do {
+                        let result = try await Task.detached(priority: .utility) { [baseline] in
+                            let next = try ActivityBaseline.capture(at: snapshot.timestamp, source: snapshot.source, previous: baseline)
+                            let activity = baseline.flatMap { next.interval(since: $0) }
+                            return (next, try activity?.packed())
+                        }.value
+                        if revision == baselineGeneration {
+                            baseline = result.0
+                            payload = result.1
+                            activityWarning = nil
+                        }
+                    } catch {
+                        activityWarning = "无法读取应用活动，电源采样继续。"
+                    }
+                }
+                guard generation == current else { return }
+                apply(snapshot, activity: payload)
             } catch {
                 lastErrorMessage = error.localizedDescription
             }
         }
     }
+
+    func apply(_ snapshot: PowerSnapshot, activity: Data? = nil) {
+        latestSnapshot = snapshot
+        let sample = HistorySample(snapshot, activity: activity, segmentStart: segmentStart)
+        if !segmentStart, activity == nil, let last = history.last, last.source == sample.source,
+           (0..<60).contains(sample.timestamp.timeIntervalSince(last.timestamp)) { return }
+        let cutoff = snapshot.timestamp.addingTimeInterval(-PowerHistoryStore.retention)
+        if let last = history.last, last.timestamp > snapshot.timestamp {
+            history.removeAll { $0.timestamp > snapshot.timestamp }
+        }
+        segmentStart = false
+        history.append(sample)
+        let expired = history.prefix { $0.timestamp < cutoff }.count
+        let excess = max(expired, history.count - PowerHistoryStore.limit)
+        if excess > 0 { history.removeFirst(excess) }
+        cachedBuckets = nil
+        guard recordHistory else { return }
+        writer.enqueue(sample) { [weak self] message in self?.writeWarning = message }
+    }
+
+    var chartEnd: Date { history.last?.timestamp ?? .distantPast }
 
     func chartSeries(for metric: ChartMetric, range: ChartTimeRange) -> [PowerChartSeries] {
         let buckets = chartBuckets(for: range)
@@ -90,10 +268,10 @@ final class PowerMonitorStore: ObservableObject {
                     average(bucket.compactMap(\.systemPowerWatts).filter { $0 > 0.05 })
                 },
                 buildSeries(kind: .batteryDischargePower, buckets: buckets) { bucket in
-                    average(bucket.compactMap(\.batteryFlowWatts).filter { $0 < -0.05 }.map(abs))
+                    average(bucket.compactMap(\.batteryPowerWatts).filter { $0 < -0.05 }.map(abs))
                 },
                 buildSeries(kind: .batteryChargePower, buckets: buckets) { bucket in
-                    average(bucket.compactMap(\.batteryFlowWatts).filter { $0 > 0.05 })
+                    average(bucket.compactMap(\.batteryPowerWatts).filter { $0 > 0.05 })
                 },
             ]
         case .batteryLevel:
@@ -114,16 +292,17 @@ final class PowerMonitorStore: ObservableObject {
         }
     }
 
-    private func chartBuckets(for range: ChartTimeRange) -> [(timestamp: Date, snapshots: [PowerSnapshot])] {
-        let lowerBound = Date().addingTimeInterval(-range.interval)
-        let samples = history.filter { $0.timestamp >= lowerBound }
+    private func chartBuckets(for range: ChartTimeRange) -> [Bucket] {
+        if let cachedBuckets, cachedBuckets.range == range { return cachedBuckets.buckets }
+        let lowerBound = chartEnd.addingTimeInterval(-range.interval)
+        let samples = history.reversed().prefix { $0.timestamp >= lowerBound }
 
         guard !samples.isEmpty else {
             return []
         }
 
         let bucketWidth = range.interval / Double(range.bucketCount)
-        var buckets: [[PowerSnapshot]] = Array(repeating: [], count: range.bucketCount)
+        var buckets: [[HistorySample]] = Array(repeating: [], count: range.bucketCount)
 
         for sample in samples {
             let elapsed = sample.timestamp.timeIntervalSince(lowerBound)
@@ -131,7 +310,7 @@ final class PowerMonitorStore: ObservableObject {
             buckets[index].append(sample)
         }
 
-        return buckets.enumerated().compactMap { index, bucket in
+        let result: [Bucket] = buckets.enumerated().compactMap { index, bucket in
             guard !bucket.isEmpty else { return nil }
 
             let timestamp = lowerBound.addingTimeInterval((Double(index) + 0.5) * bucketWidth)
@@ -140,12 +319,14 @@ final class PowerMonitorStore: ObservableObject {
                 snapshots: bucket
             )
         }
+        cachedBuckets = (range, result)
+        return result
     }
 
     private func buildSeries(
         kind: PowerChartSeriesKind,
-        buckets: [(timestamp: Date, snapshots: [PowerSnapshot])],
-        valueForBucket: ([PowerSnapshot]) -> Double?
+        buckets: [Bucket],
+        valueForBucket: ([HistorySample]) -> Double?
     ) -> PowerChartSeries {
         let points = buckets.compactMap { bucket -> PowerChartPoint? in
             guard let value = valueForBucket(bucket.snapshots) else {
@@ -166,43 +347,16 @@ final class PowerMonitorStore: ObservableObject {
         return values.reduce(0, +) / Double(values.count)
     }
 
-    func recentSnapshots(limit: Int) -> [PowerSnapshot] {
-        Array(history.suffix(limit))
-    }
-
-    var lastUpdatedText: String {
-        guard let latestSnapshot else {
-            return "尚未完成首次采样"
-        }
-
-        return PowerFormatting.relativeUpdateTime(from: latestSnapshot.timestamp)
-    }
-
     var sessionSummary: SessionSummary? {
         guard let latestSnapshot else {
             return nil
         }
 
-        let contiguousSession = history.reversed().reduce(into: [PowerSnapshot]()) { partialResult, snapshot in
-            if partialResult.isEmpty {
-                partialResult.append(snapshot)
-                return
-            }
-
-            guard let last = partialResult.last else {
-                return
-            }
-
-            let sameSource = snapshot.source == last.source
-            let gapIsSmall = last.timestamp.timeIntervalSince(snapshot.timestamp) <= AppConstants.refreshInterval * 3
-
-            if sameSource && gapIsSmall {
-                partialResult.append(snapshot)
-            }
-        }
-
-        guard let earliest = contiguousSession.last else {
-            return nil
+        guard var earliest = history.last else { return nil }
+        for sample in history.reversed().dropFirst() {
+            guard sample.source == earliest.source, earliest.segmentStart != true,
+                  earliest.timestamp.timeIntervalSince(sample.timestamp) <= (earliest.segmentStart == nil ? 90 : 660) else { break }
+            earliest = sample
         }
 
         let deltaPercent = (latestSnapshot.batteryLevel - earliest.batteryLevel) * 100.0
@@ -225,47 +379,5 @@ final class PowerMonitorStore: ObservableObject {
             batteryPercentDelta: deltaPercent,
             capacityDeltaMah: nil
         )
-    }
-
-    private func refresh() async {
-        do {
-            let collector = self.collector
-            async let snapshotTask: PowerSnapshot = Task.detached(priority: .utility) {
-                try collector.readSnapshot()
-            }.value
-            async let processStatsTask: [ProcessEnergyStat] = Task.detached(priority: .utility) { [processStatsProvider] in
-                processStatsProvider.currentStats()
-            }.value
-
-            let snapshot = try await snapshotTask
-            let processStats = await processStatsTask
-
-            apply(snapshot)
-            topProcesses = processStats
-        } catch {
-            lastErrorMessage = error.localizedDescription
-            logger.error("Power refresh failed: \(error.localizedDescription, privacy: .public)")
-        }
-    }
-
-    private func apply(_ snapshot: PowerSnapshot) {
-        lastErrorMessage = nil
-        latestSnapshot = snapshot
-        history = prunedHistory(afterAppending: snapshot)
-
-        let historyToPersist = history
-        historyStore.save(historyToPersist)
-    }
-
-    private func prunedHistory(afterAppending snapshot: PowerSnapshot) -> [PowerSnapshot] {
-        let merged = (history + [snapshot]).sorted { $0.timestamp < $1.timestamp }
-        let lowerBound = snapshot.timestamp.addingTimeInterval(-Self.maxHistoryAge)
-        let ageFiltered = merged.filter { $0.timestamp >= lowerBound }
-
-        if ageFiltered.count > Self.maxHistoryCount {
-            return Array(ageFiltered.suffix(Self.maxHistoryCount))
-        }
-
-        return ageFiltered
     }
 }

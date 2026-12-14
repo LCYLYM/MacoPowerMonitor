@@ -193,7 +193,7 @@ enum ChartTimeRange: String, CaseIterable, Identifiable {
     var bucketCount: Int {
         switch self {
         case .oneHour:
-            return 24
+            return 12
         case .twentyFourHours:
             return 48
         case .tenDays:

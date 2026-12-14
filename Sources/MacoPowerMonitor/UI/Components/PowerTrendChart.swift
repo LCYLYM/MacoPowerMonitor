@@ -1,390 +1,153 @@
 import SwiftUI
 
+private typealias Theme = PowerMonitorTheme
+
 struct PowerTrendChart: View {
     let series: [PowerChartSeries]
     let metric: ChartMetric
     let range: ChartTimeRange
+    let end: Date
     let showsXAxis: Bool
+    @Binding var hovered: Int?
 
-    private var visibleSeries: [PowerChartSeries] {
-        series
-            .map { PowerChartSeries(id: $0.id, points: $0.points.sorted { $0.timestamp < $1.timestamp }) }
-            .filter(\.hasData)
+    private var start: Date { end.addingTimeInterval(-range.interval) }
+    private var step: TimeInterval { range.interval / Double(range.bucketCount) }
+    private let margin: CGFloat = 36
+
+    private func label(_ date: Date, detailed: Bool = false) -> String {
+        let format = Date.FormatStyle().locale(Locale(identifier: "zh_CN"))
+        let time = PowerFormatting.clockTime(date)
+        if range == .tenDays {
+            let day = date.formatted(format.month(.defaultDigits).day())
+            return detailed ? day + " " + time : day
+        }
+        return time
+    }
+
+    private func value(_ line: PowerChartSeries) -> String {
+        let index = hovered ?? (range.bucketCount - 1)
+        let center = start.addingTimeInterval((Double(index) + 0.5) * step)
+        let point = line.points.last { abs($0.timestamp.timeIntervalSince(center)) < step / 2 }
+        return point.map { metric.formatValue($0.value) } ?? "—"
     }
 
     var body: some View {
-        if visibleSeries.isEmpty {
-            VStack(spacing: 6) {
-                Image(systemName: "chart.xyaxis.line")
-                    .font(.system(size: 16))
-                    .foregroundStyle(PowerMonitorTheme.muted)
-                Text(metric.emptyStateTitle)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(PowerMonitorTheme.muted)
-            }
-            .frame(maxWidth: .infinity, minHeight: chartHeight)
-            .background(chartBackground)
-            .clipShape(RoundedRectangle(cornerRadius: 14))
-        } else {
-            VStack(spacing: 4) {
-                GeometryReader { geometry in
-                    CompactHistoryCanvas(
-                        metric: metric,
-                        series: visibleSeries,
-                        range: range,
-                        size: geometry.size
-                    )
+        VStack(spacing: 5) {
+            HStack(spacing: 6) {
+                ForEach(series) { line in
+                    HStack(spacing: 4) {
+                        Circle().fill(line.id.color).frame(width: 6, height: 6)
+                        Text(line.title).foregroundStyle(Theme.tertiary)
+                        Text(value(line)).monospacedDigit()
+                    }
+                    .accessibilityElement(children: .combine)
                 }
-                .frame(height: chartHeight)
+                Spacer(minLength: 0)
+                if let hovered, series.count < 3 && !showsXAxis {
+                    Text(label(start.addingTimeInterval((Double(hovered) + 0.5) * step), detailed: true))
+                        .foregroundStyle(Theme.accent)
+                }
+            }
+            .font(.system(size: 11, weight: .medium))
+            .lineLimit(1).minimumScaleFactor(0.85)
+            if series.contains(where: \.hasData) {
+                chart
+            }
+            if showsXAxis {
+                HStack {
+                    Text(label(start))
+                    Spacer()
+                    if let hovered {
+                        Text(label(start.addingTimeInterval((Double(hovered) + 0.5) * step), detailed: true))
+                            .foregroundStyle(Theme.accent)
+                    } else {
+                        Text(label(start.addingTimeInterval(range.interval / 2)))
+                    }
+                    Spacer()
+                    Text(label(end))
+                }
+                .font(.caption.monospacedDigit()).foregroundStyle(Theme.muted).padding(.leading, margin)
+            }
+        }
+    }
 
-                if showsXAxis {
-                    HStack {
-                        ForEach(xAxisLabels, id: \.self) { label in
-                            Text(label)
-                                .font(.system(size: 9, weight: .medium))
-                                .foregroundStyle(PowerMonitorTheme.muted)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+    private var chart: some View {
+        GeometryReader { proxy in
+            let width = max(1, proxy.size.width - margin - 4)
+            Canvas { context, size in
+                let height = size.height - 14
+                let peak = series.flatMap(\.points).map(\.value).max() ?? 0
+                let increment = metric == .power ? 10.0 : 0.5
+                let maximum = metric == .batteryLevel ? 100 : max(1, ceil(peak / increment)) * increment
+                for i in 0...2 {
+                    let fraction = Double(i) / 2
+                    let y = 7 + height * (1 - fraction)
+                    let text = metric.formatValue(fraction * maximum)
+                        .replacingOccurrences(of: ".0W", with: "W")
+                        .replacingOccurrences(of: ".00A", with: "A")
+                    context.draw(Text(text).font(.system(size: 10)).foregroundColor(Theme.muted),
+                                 at: CGPoint(x: margin - 5, y: y), anchor: .trailing)
+                    var grid = Path()
+                    grid.move(to: CGPoint(x: margin, y: y))
+                    grid.addLine(to: CGPoint(x: margin + width, y: y))
+                    context.stroke(grid, with: .color(.white.opacity(0.14)), style: StrokeStyle(lineWidth: 1, dash: [3, 4]))
+                }
+                if let hovered {
+                    let center = margin + (Double(hovered) + 0.5) * width / Double(range.bucketCount)
+                    context.fill(Path(CGRect(x: center - 0.5, y: 0, width: 1, height: size.height)), with: .color(.white.opacity(0.55)))
+                }
+                for line in series {
+                    let color = line.id.color
+                    var path = Path()
+                    var previous: Date?
+                    for point in line.points {
+                        let px = margin + width * point.timestamp.timeIntervalSince(start) / range.interval
+                        let py = 7 + height * (1 - point.value / maximum)
+                        let focused = hovered == Int(point.timestamp.timeIntervalSince(start) / step)
+                        if metric == .batteryLevel {
+                            let w = min(12, 0.67 * width / Double(range.bucketCount))
+                            let rect = CGRect(x: px - w / 2, y: py, width: w, height: max(2, height + 7 - py))
+                            context.fill(Path(roundedRect: rect, cornerRadius: 2),
+                                         with: .color(focused ? .white : color.opacity(0.85)))
+                        } else {
+                            let position = CGPoint(x: px, y: py)
+                            if let previous, point.timestamp.timeIntervalSince(previous) < step * 1.5 {
+                                path.addLine(to: position)
+                            } else {
+                                path.move(to: position)
+                            }
+                            previous = point.timestamp
+                            let radius: CGFloat = focused ? 4 : (point.id == line.points.last?.id ? 3 : 1.6)
+                            context.fill(Path(ellipseIn: CGRect(x: px-radius, y: py-radius, width: radius*2, height: radius*2)),
+                                         with: .color(color))
                         }
                     }
-                    .padding(.leading, 28)
-                    .padding(.trailing, 8)
+                    context.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+                }
+            }
+            .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let point):
+                    let index = Int(floor((point.x - margin) / width * CGFloat(range.bucketCount)))
+                    let next = (0..<range.bucketCount).contains(index) ? index : nil
+                    if hovered != next { hovered = next }
+                case .ended:
+                    hovered = nil
                 }
             }
         }
-    }
-
-    private var chartHeight: CGFloat {
-        switch metric {
-        case .batteryLevel:
-            return 78
-        case .power, .chargeRate:
-            return 92
-        }
-    }
-
-    private var chartBackground: some ShapeStyle {
-        Color.white.opacity(0.045)
-    }
-
-    private var xAxisLabels: [String] {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-
-        switch range {
-        case .oneHour:
-            formatter.dateFormat = "HH:mm"
-        case .twentyFourHours:
-            formatter.dateFormat = "HH"
-        case .tenDays:
-            formatter.dateFormat = "M/d"
-        }
-
-        let points = visibleSeries.flatMap(\.points)
-        guard let first = points.first?.timestamp, let last = points.last?.timestamp else {
-            return []
-        }
-
-        let ticks = 4
-        let interval = last.timeIntervalSince(first) / Double(max(ticks - 1, 1))
-        return (0..<ticks).map { formatter.string(from: first.addingTimeInterval(Double($0) * interval)) }
+        .frame(height: metric == .batteryLevel ? 52 : 68)
     }
 }
 
-private struct CompactHistoryCanvas: View {
-    let metric: ChartMetric
-    let series: [PowerChartSeries]
-    let range: ChartTimeRange
-    let size: CGSize
-
-    private var chartRect: CGRect {
-        CGRect(x: 28, y: 8, width: max(size.width - 36, 10), height: max(size.height - 14, 10))
-    }
-
-    private var allPoints: [PowerChartPoint] {
-        series.flatMap(\.points).sorted { $0.timestamp < $1.timestamp }
-    }
-
-    var body: some View {
-        ZStack(alignment: .topLeading) {
-            RoundedRectangle(cornerRadius: 14)
-                .fill(Color.white.opacity(0.045))
-
-            gridLayer
-
-            if metric == .batteryLevel {
-                batteryBarsLayer
-            } else {
-                historyLinesLayer
-            }
-
-            yAxisLabelsLayer
+private extension PowerChartSeriesKind {
+    var color: Color {
+        switch self {
+        case .systemInputPower: Theme.accent
+        case .batteryLevel, .batteryChargePower: Theme.green
+        case .batteryDischargePower, .batteryDischargeCurrent: Theme.orange
+        case .batteryChargeCurrent: Theme.cyan
         }
-        .clipShape(RoundedRectangle(cornerRadius: 14))
-    }
-
-    private var gridLayer: some View {
-        Canvas { context, _ in
-            let horizontalTicks = yAxisTicks
-            for tick in horizontalTicks {
-                let y = yPosition(for: tick.value)
-                var path = Path()
-                path.move(to: CGPoint(x: chartRect.minX, y: y))
-                path.addLine(to: CGPoint(x: chartRect.maxX, y: y))
-                context.stroke(
-                    path,
-                    with: .color(Color.white.opacity(tick.value == 0 ? 0.12 : 0.08)),
-                    style: StrokeStyle(lineWidth: 1, dash: [3, 5])
-                )
-            }
-
-            for index in 0..<4 {
-                let x = chartRect.minX + chartRect.width * CGFloat(index) / 3.0
-                var path = Path()
-                path.move(to: CGPoint(x: x, y: chartRect.minY))
-                path.addLine(to: CGPoint(x: x, y: chartRect.maxY))
-                context.stroke(
-                    path,
-                    with: .color(Color.white.opacity(0.05)),
-                    style: StrokeStyle(lineWidth: 1, dash: [3, 5])
-                )
-            }
-        }
-    }
-
-    private var historyLinesLayer: some View {
-        ZStack {
-            ForEach(series) { series in
-                let points = pointsForSeries(series)
-                if points.count >= 2 {
-                    HistoryAreaShape(points: points, baselineY: chartRect.maxY)
-                        .fill(style(for: series.id).fillGradient)
-
-                    HistoryLineShape(points: points)
-                        .stroke(style(for: series.id).lineColor, style: style(for: series.id).strokeStyle)
-
-                    if let lastPoint = points.last {
-                        Circle()
-                            .fill(style(for: series.id).lineColor)
-                            .frame(width: 8, height: 8)
-                            .position(lastPoint)
-                    }
-                }
-            }
-        }
-    }
-
-    private var batteryBarsLayer: some View {
-        let primarySeries = series.first(where: { $0.id == .batteryLevel }) ?? series.first
-        let points = primarySeries.map(pointsForSeries) ?? []
-        let stepWidth = chartRect.width / CGFloat(max(points.count, 1))
-        let barWidth = min(max(stepWidth * 0.54, 3), 7)
-
-        return ZStack {
-            ForEach(Array(points.enumerated()), id: \.offset) { index, point in
-                let x = chartRect.minX + stepWidth * (CGFloat(index) + 0.5)
-                let y = point.y
-                let height = chartRect.maxY - y
-
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(index == points.count - 1 ? PowerMonitorTheme.green : PowerMonitorTheme.accent)
-                    .frame(width: barWidth, height: max(height, 2))
-                    .position(x: x, y: y + height / 2)
-            }
-        }
-    }
-
-    private var yAxisLabelsLayer: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(yAxisTicks) { tick in
-                Text(tick.label)
-                    .font(.system(size: 9, weight: .semibold, design: .rounded))
-                    .foregroundStyle(PowerMonitorTheme.muted)
-                    .frame(height: tick.slotHeight, alignment: .topLeading)
-            }
-        }
-        .padding(.top, 4)
-        .padding(.leading, 6)
-    }
-
-    private var yAxisTicks: [AxisTick] {
-        let maxValue = max(series.flatMap(\.points).map(\.value).max() ?? 0, metric == .batteryLevel ? 100 : 1)
-
-        switch metric {
-        case .batteryLevel:
-            return axisTicks(values: [100, 50, 0], labels: ["100%", "50%", "0%"])
-        case .power:
-            let capped = niceCeiling(for: maxValue, preferredSteps: [10, 20, 30])
-            return axisTicks(
-                values: [capped, capped * 2.0 / 3.0, capped / 3.0, 0],
-                labels: [
-                    formatYAxisValue(capped),
-                    formatYAxisValue(capped * 2.0 / 3.0),
-                    formatYAxisValue(capped / 3.0),
-                    formatYAxisValue(0)
-                ]
-            )
-        case .chargeRate:
-            let capped = niceCeiling(for: maxValue, preferredSteps: [0.5, 1.0, 2.0])
-            return axisTicks(
-                values: [capped, capped * 2.0 / 3.0, capped / 3.0, 0],
-                labels: [
-                    formatYAxisValue(capped),
-                    formatYAxisValue(capped * 2.0 / 3.0),
-                    formatYAxisValue(capped / 3.0),
-                    formatYAxisValue(0)
-                ]
-            )
-        }
-    }
-
-    private func axisTicks(values: [Double], labels: [String]) -> [AxisTick] {
-        let slotHeight = chartRect.height / CGFloat(max(values.count - 1, 1))
-        return zip(values, labels).map { value, label in
-            AxisTick(value: value, label: label, slotHeight: slotHeight)
-        }
-    }
-
-    private func pointsForSeries(_ series: PowerChartSeries) -> [CGPoint] {
-        series.points.map { point in
-            CGPoint(
-                x: xPosition(for: point.timestamp),
-                y: yPosition(for: point.value)
-            )
-        }
-    }
-
-    private func xPosition(for timestamp: Date) -> CGFloat {
-        guard let first = allPoints.first?.timestamp, let last = allPoints.last?.timestamp else {
-            return chartRect.minX
-        }
-
-        let total = max(last.timeIntervalSince(first), 1)
-        let offset = timestamp.timeIntervalSince(first)
-        return chartRect.minX + chartRect.width * CGFloat(offset / total)
-    }
-
-    private func yPosition(for value: Double) -> CGFloat {
-        let maximum = max(yAxisTicks.first?.value ?? 1, 1)
-        let normalized = min(max(value / maximum, 0), 1)
-        return chartRect.maxY - chartRect.height * CGFloat(normalized)
-    }
-
-    private func style(for kind: PowerChartSeriesKind) -> ChartSeriesStyle {
-        switch kind {
-        case .systemInputPower:
-            return ChartSeriesStyle(
-                lineColor: PowerMonitorTheme.accent,
-                fillGradient: LinearGradient(colors: [PowerMonitorTheme.accent.opacity(0.20), PowerMonitorTheme.accent.opacity(0.02)], startPoint: .top, endPoint: .bottom),
-                strokeStyle: StrokeStyle(lineWidth: 2.1, lineCap: .round, lineJoin: .round)
-            )
-        case .batteryDischargePower:
-            return ChartSeriesStyle(
-                lineColor: PowerMonitorTheme.orange,
-                fillGradient: LinearGradient(colors: [PowerMonitorTheme.orange.opacity(0.12), PowerMonitorTheme.orange.opacity(0.02)], startPoint: .top, endPoint: .bottom),
-                strokeStyle: StrokeStyle(lineWidth: 1.9, lineCap: .round, lineJoin: .round)
-            )
-        case .batteryChargePower:
-            return ChartSeriesStyle(
-                lineColor: PowerMonitorTheme.green,
-                fillGradient: LinearGradient(colors: [PowerMonitorTheme.green.opacity(0.12), PowerMonitorTheme.green.opacity(0.02)], startPoint: .top, endPoint: .bottom),
-                strokeStyle: StrokeStyle(lineWidth: 1.9, lineCap: .round, lineJoin: .round)
-            )
-        case .batteryDischargeCurrent:
-            return ChartSeriesStyle(
-                lineColor: PowerMonitorTheme.red,
-                fillGradient: LinearGradient(colors: [PowerMonitorTheme.red.opacity(0.12), PowerMonitorTheme.red.opacity(0.02)], startPoint: .top, endPoint: .bottom),
-                strokeStyle: StrokeStyle(lineWidth: 1.9, lineCap: .round, lineJoin: .round)
-            )
-        case .batteryChargeCurrent:
-            return ChartSeriesStyle(
-                lineColor: PowerMonitorTheme.cyan,
-                fillGradient: LinearGradient(colors: [PowerMonitorTheme.cyan.opacity(0.12), PowerMonitorTheme.cyan.opacity(0.02)], startPoint: .top, endPoint: .bottom),
-                strokeStyle: StrokeStyle(lineWidth: 1.9, lineCap: .round, lineJoin: .round)
-            )
-        case .batteryLevel:
-            return ChartSeriesStyle(
-                lineColor: PowerMonitorTheme.green,
-                fillGradient: LinearGradient(colors: [PowerMonitorTheme.green.opacity(0.18), PowerMonitorTheme.green.opacity(0.02)], startPoint: .top, endPoint: .bottom),
-                strokeStyle: StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round)
-            )
-        }
-    }
-
-    private func formatYAxisValue(_ value: Double) -> String {
-        switch metric {
-        case .power:
-            return String(format: "%.0fW", value)
-        case .batteryLevel:
-            return String(format: "%.0f%%", value)
-        case .chargeRate:
-            return String(format: "%.1fA", value)
-        }
-    }
-
-    private func niceCeiling(for value: Double, preferredSteps: [Double]) -> Double {
-        for step in preferredSteps {
-            let candidate = ceil(value / step) * step
-            if candidate > 0 {
-                return candidate
-            }
-        }
-
-        return ceil(value)
-    }
-}
-
-private struct AxisTick: Identifiable {
-    let value: Double
-    let label: String
-    let slotHeight: CGFloat
-
-    var id: Double { value }
-}
-
-private struct ChartSeriesStyle {
-    let lineColor: Color
-    let fillGradient: LinearGradient
-    let strokeStyle: StrokeStyle
-}
-
-private struct HistoryLineShape: Shape {
-    let points: [CGPoint]
-
-    func path(in rect: CGRect) -> Path {
-        guard let first = points.first else {
-            return Path()
-        }
-
-        var path = Path()
-        path.move(to: first)
-
-        for point in points.dropFirst() {
-            path.addLine(to: point)
-        }
-
-        return path
-    }
-}
-
-private struct HistoryAreaShape: Shape {
-    let points: [CGPoint]
-    let baselineY: CGFloat
-
-    func path(in rect: CGRect) -> Path {
-        guard let first = points.first, let last = points.last else {
-            return Path()
-        }
-
-        var path = Path()
-        path.move(to: CGPoint(x: first.x, y: baselineY))
-        path.addLine(to: first)
-
-        for point in points.dropFirst() {
-            path.addLine(to: point)
-        }
-
-        path.addLine(to: CGPoint(x: last.x, y: baselineY))
-        path.closeSubpath()
-        return path
     }
 }

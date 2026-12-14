@@ -7,9 +7,8 @@ struct SectionCard<Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(title)
-                .font(.system(size: 11, weight: .semibold))
-                .tracking(1.2)
-                .foregroundStyle(PowerMonitorTheme.tertiary)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(PowerMonitorTheme.secondary)
 
             content
         }

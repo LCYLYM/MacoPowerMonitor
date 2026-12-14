@@ -16,7 +16,7 @@ final class RepeatingTaskScheduler: @unchecked Sendable {
 
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(
-            deadline: .now(),
+            deadline: .now() + interval,
             repeating: interval,
             leeway: .milliseconds(Int(tolerance * 1_000))
         )

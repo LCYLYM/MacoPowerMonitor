@@ -23,11 +23,15 @@ enum PowerFormatting {
         return "\(minutes)m"
     }
 
-    static func clockTime(_ date: Date) -> String {
+    private static let clockFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
         formatter.dateFormat = "HH:mm"
-        return formatter.string(from: date)
+        return formatter
+    }()
+
+    static func clockTime(_ date: Date) -> String {
+        clockFormatter.string(from: date)
     }
 
     static func relativeUpdateTime(from date: Date) -> String {
@@ -45,7 +49,7 @@ enum PowerFormatting {
 
     static func watts(_ value: Double?) -> String {
         guard let value else {
-            return "-- W"
+            return "—"
         }
 
         return String(format: "%.1f W", value)
@@ -53,7 +57,7 @@ enum PowerFormatting {
 
     static func amps(fromMilliamps milliamps: Int?) -> String {
         guard let milliamps else {
-            return "-- A"
+            return "—"
         }
 
         return String(format: "%.2f A", Double(milliamps) / 1_000.0)
@@ -61,7 +65,7 @@ enum PowerFormatting {
 
     static func volts(fromMillivolts millivolts: Int?) -> String {
         guard let millivolts else {
-            return "-- V"
+            return "—"
         }
 
         return String(format: "%.2f V", Double(millivolts) / 1_000.0)
@@ -69,7 +73,7 @@ enum PowerFormatting {
 
     static func temperature(_ value: Double?) -> String {
         guard let value else {
-            return "-- °C"
+            return "—"
         }
 
         return String(format: "%.1f °C", value)
@@ -77,7 +81,7 @@ enum PowerFormatting {
 
     static func milliampHours(_ value: Int?) -> String {
         guard let value else {
-            return "-- mAh"
+            return "—"
         }
 
         return "\(value) mAh"

@@ -5,20 +5,24 @@ enum CommandRunner {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: executable)
         task.arguments = arguments
-
-        let outputPipe = Pipe()
-        let errorPipe = Pipe()
-        task.standardOutput = outputPipe
-        task.standardError = errorPipe
+        let output = Pipe()
+        let errors = Pipe()
+        task.standardOutput = output
+        task.standardError = errors
         try task.run()
-        task.waitUntilExit()
-
-        let output = outputPipe.fileHandleForReading.readDataToEndOfFile()
-        if task.terminationStatus == 0 {
-            return output
+        // Drain both streams while the child can still be writing.
+        let errorReader = DispatchQueue(label: "com.codex.MacoPowerMonitor.stderr", qos: .utility)
+        let errorData = DispatchWorkItem {
+            _ = errors.fileHandleForReading.readDataToEndOfFile()
         }
-
-        let error = String(data: errorPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "Unknown error"
-        throw NSError(domain: "CommandRunner", code: Int(task.terminationStatus), userInfo: [NSLocalizedDescriptionKey: error])
+        errorReader.async(execute: errorData)
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
+        errorData.wait()
+        guard task.terminationStatus == 0 else {
+            throw NSError(domain: "CommandRunner", code: Int(task.terminationStatus),
+                          userInfo: [NSLocalizedDescriptionKey: "\(URL(fileURLWithPath: executable).lastPathComponent) 执行失败（\(task.terminationStatus)）"])
+        }
+        return data
     }
 }

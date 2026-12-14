@@ -1,5 +1,4 @@
 import Foundation
-import OSLog
 
 struct ProcessEnergyStat: Identifiable, Sendable {
     let pid: Int
@@ -19,48 +18,20 @@ struct ProcessEnergyStat: Identifiable, Sendable {
     }
 }
 
-final class ProcessEnergyStatsProvider: @unchecked Sendable {
-    static let shared = ProcessEnergyStatsProvider()
-
-    private let logger = Logger(subsystem: AppConstants.subsystem, category: "process-energy")
-    private let queue = DispatchQueue(label: "com.codex.MacoPowerMonitor.process-energy")
-    private var cachedStats: [ProcessEnergyStat] = []
-    private var lastRefreshDate: Date?
-    private let refreshInterval: TimeInterval = 30
-
-    func currentStats(limit: Int = 6) -> [ProcessEnergyStat] {
-        queue.sync {
-            let now = Date()
-            if let lastRefreshDate,
-               now.timeIntervalSince(lastRefreshDate) < refreshInterval,
-               !cachedStats.isEmpty {
-                return Array(cachedStats.prefix(limit))
-            }
-
-            do {
-                cachedStats = try fetchStats()
-                lastRefreshDate = now
-                return Array(cachedStats.prefix(limit))
-            } catch {
-                logger.error("Failed to fetch process energy stats: \(error.localizedDescription, privacy: .public)")
-                return Array(cachedStats.prefix(limit))
-            }
-        }
-    }
-
-    private func fetchStats() throws -> [ProcessEnergyStat] {
+enum ProcessEnergyStatsProvider {
+    static func currentStats(limit: Int = 4) throws -> [ProcessEnergyStat] {
         let data = try CommandRunner.run(
             executable: "/usr/bin/top",
-            arguments: ["-l", "1", "-o", "cpu", "-stats", "pid,command,cpu,mem,power"]
+            arguments: ["-l", "2", "-s", "1", "-n", "12", "-o", "power", "-stats", "pid,command,cpu,mem,power"]
         )
 
         let output = String(decoding: data, as: UTF8.self)
         let rows = output.split(separator: "\n").map(String.init)
-        guard let headerIndex = rows.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("PID") }) else {
+        guard let headerIndex = rows.lastIndex(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("PID") }) else {
             return []
         }
 
-        return rows
+        return Array(rows
             .dropFirst(headerIndex + 1)
             .compactMap(parseRow(_:))
             .filter { $0.command != "top" && $0.command != "MacoPowerMonitor" }
@@ -69,24 +40,24 @@ final class ProcessEnergyStatsProvider: @unchecked Sendable {
                     return lhs.cpuPercent > rhs.cpuPercent
                 }
                 return lhs.powerScore > rhs.powerScore
-            }
+            }.prefix(limit))
     }
 
-    private func parseRow(_ row: String) -> ProcessEnergyStat? {
+    static func parseRow(_ row: String) -> ProcessEnergyStat? {
         let parts = row.split(whereSeparator: \.isWhitespace)
         guard parts.count >= 5,
               let pid = Int(parts[0]),
-              let cpu = Double(parts[2]),
-              let power = Double(parts[4]) else {
+              let cpu = Double(parts[parts.count - 3]),
+              let power = Double(parts[parts.count - 1]) else {
             return nil
         }
 
         return ProcessEnergyStat(
             pid: pid,
-            command: String(parts[1]),
+            command: parts[1..<(parts.count - 3)].joined(separator: " "),
             cpuPercent: cpu,
             powerScore: power,
-            memoryText: String(parts[3])
+            memoryText: String(parts[parts.count - 2])
         )
     }
 }
